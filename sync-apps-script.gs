@@ -1,19 +1,30 @@
 /**
  * Respaldo en Google Drive para la app "Gym".
- * Guarda tus datos y, si lo activas, tus fotos de progreso en la carpeta "Gym app" de tu propio Drive.
+ * Guarda tus datos en la carpeta "GYM App/Data" de tu Drive:
+ *  - gym-datos.json: tus datos al día.
+ *  - gym-datos-dia-anterior.json: la versión del día anterior, por si acaso.
+ *  - gym-AAAA-semanaNN.json: una copia por semana (se conservan las últimas 12).
+ *  - fotos/: tus fotos de progreso, si activas su respaldo en la app.
  * Solo responde si la app le manda tu clave secreta (se crea con la función crearClave).
  *
  * Instalación:
- *  1. Pega este código en un proyecto nuevo de script.google.com y guarda.
+ *  1. En Drive, dentro de la carpeta GYM App: Nuevo → Más → Google Apps Script.
+ *     Borra lo que trae, pega este código y guarda.
  *  2. Elige la función crearClave arriba y presiona Ejecutar. Autoriza con tu cuenta.
  *     En el registro aparece "Tu clave: ...". Cópiala.
  *  3. Implementar → Nueva implementación → Aplicación web.
  *     Ejecutar como: Yo. Quién tiene acceso: Cualquier persona. Copia la URL que termina en /exec.
  *  4. En la app: Ajustes → Respaldo en Google Drive → pega la URL y la clave.
+ *
+ * Si ya lo tenías instalado y solo lo actualizas: pega este código, guarda y luego
+ * Implementar → Gestionar implementaciones → lápiz → Versión: Nueva versión → Implementar.
+ * Así la URL y la clave no cambian.
  */
-const FOLDER_NAME = 'Gym app';
+const APP_FOLDER = 'GYM App';
+const DATA_FOLDER = 'Data';
 const FILE_NAME = 'gym-datos.json';
 const BACKUP_NAME = 'gym-datos-dia-anterior.json';
+const WEEKLY_KEEP = 12; // copias semanales que se conservan
 
 function crearClave() {
   const props = PropertiesService.getScriptProperties();
@@ -22,8 +33,9 @@ function crearClave() {
     key = Utilities.getUuid().replace(/-/g, '');
     props.setProperty('SYNC_KEY', key);
   }
-  getFolder_(); // crea la carpeta y pide el permiso de Drive en este primer uso
+  const folder = getFolder_(); // busca GYM App/Data (la crea si falta) y pide el permiso de Drive
   Logger.log('Tu clave: ' + key);
+  Logger.log('Tus datos se guardan en: ' + APP_FOLDER + '/' + folder.getName() + '. Si vuelves a ejecutar crearClave, la clave no cambia.');
   return key;
 }
 
@@ -59,6 +71,8 @@ function doPost(e) {
           props.setProperty('BACKUP_DAY', day);
         }
         file.setContent(JSON.stringify(req.data));
+        // La primera sincronización de cada semana guarda una copia semanal. Si falla, la sincronización sigue.
+        try { weeklyCopy_(req.data); } catch (err) { Logger.log('Copia semanal: ' + err); }
         return reply_({ ok: true, savedAt: req.data.savedAt || 0 });
       } finally {
         lock.releaseLock();
@@ -105,6 +119,36 @@ function doPost(e) {
   return reply_({ ok: false, error: 'bad_request' });
 }
 
+function weeklyCopy_(data) {
+  const props = PropertiesService.getScriptProperties();
+  const ymd = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd').split('-').map(Number);
+  const w = isoWeek_(ymd[0], ymd[1], ymd[2]);
+  const tag = w.year + '-semana' + (w.week < 10 ? '0' : '') + w.week;
+  if (props.getProperty('WEEKLY_TAG') === tag) return;
+  const folder = getFolder_();
+  const name = 'gym-' + tag + '.json';
+  const same = folder.getFilesByName(name);
+  if (same.hasNext()) same.next().setContent(JSON.stringify(data));
+  else folder.createFile(name, JSON.stringify(data), MimeType.PLAIN_TEXT);
+  props.setProperty('WEEKLY_TAG', tag);
+  // Deja solo las últimas WEEKLY_KEEP copias (las viejas van a la papelera, 30 días para recuperarlas).
+  const re = /^gym-\d{4}-semana\d{2}\.json$/;
+  const list = [];
+  const it = folder.getFiles();
+  while (it.hasNext()) { const f = it.next(); if (re.test(f.getName())) list.push(f); }
+  list.sort((a, b) => a.getName() < b.getName() ? 1 : -1);
+  list.slice(WEEKLY_KEEP).forEach(f => f.setTrashed(true));
+}
+
+// Semana ISO (lunes a domingo; la semana 1 es la que trae el primer jueves del año).
+function isoWeek_(y, m, d) {
+  const t = new Date(Date.UTC(y, m - 1, d));
+  const dow = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - dow);
+  const y1 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+  return { year: t.getUTCFullYear(), week: Math.ceil(((t - y1) / 86400000 + 1) / 7) };
+}
+
 function doGet() {
   return reply_({ ok: true, app: 'gym-sync' });
 }
@@ -116,15 +160,22 @@ function trashByName_(name) {
   while (it.hasNext()) it.next().setTrashed(true);
 }
 
+// Carpeta GYM App/Data. Usa la carpeta GYM App que ya tienes; si no la encuentra, la crea.
 function getFolder_() {
   const props = PropertiesService.getScriptProperties();
-  const id = props.getProperty('FOLDER_ID');
+  const id = props.getProperty('DATA_FOLDER_ID');
   if (id) {
     try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (err) {}
   }
-  const f = DriveApp.createFolder(FOLDER_NAME);
-  props.setProperty('FOLDER_ID', f.getId());
-  return f;
+  const app = firstFolder_(DriveApp.getFoldersByName(APP_FOLDER)) || DriveApp.createFolder(APP_FOLDER);
+  const data = firstFolder_(app.getFoldersByName(DATA_FOLDER)) || app.createFolder(DATA_FOLDER);
+  props.setProperty('DATA_FOLDER_ID', data.getId());
+  return data;
+}
+
+function firstFolder_(it) {
+  while (it.hasNext()) { const f = it.next(); if (!f.isTrashed()) return f; }
+  return null;
 }
 
 function photosFolder_() {

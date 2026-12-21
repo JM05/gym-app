@@ -23,23 +23,31 @@ App para registrar tus entrenamientos desde el celular. Funciona sin señal y gu
 El repositorio es público, pero tus datos no están ahí: viven en tu celular y en tu Drive. La URL del script y la clave solo se guardan en la app, nunca en el repositorio.
 
 ## Respaldo en Google Drive (opcional)
-Funciona como en tu app del GRE: un script de Google en tu propia cuenta guarda tus datos en la carpeta **Gym app** de tu Drive.
+Funciona como tus apps de dinero, hábitos y GRE: un script de Google en tu propia cuenta guarda tus datos en tu Drive.
 
-1. Entra a [script.google.com](https://script.google.com) → **Nuevo proyecto**. Ponle de nombre "Gym respaldo".
-2. Borra el código que trae, pega todo el contenido de `sync-apps-script.gs` y guarda.
-3. Arriba, en el selector de funciones, elige **crearClave** y presiona **Ejecutar**. Google te pide permiso para usar tu Drive; como el script es tuyo, aparece "Google no verificó esta app": entra a *Configuración avanzada* → *Ir a Gym respaldo*. Al terminar, en el registro de ejecución aparece `Tu clave: ...`. Cópiala.
+Cómo queda la carpeta **GYM App** en tu Drive:
+- **Apps Script** del gym (lo creas tú en el paso 1).
+- **git files**: copia de todos los archivos del repositorio, para tener a la mano la última versión.
+- **Data**: `gym-datos.json` (tus datos al día), `gym-datos-dia-anterior.json`, una copia por semana `gym-AAAA-semanaNN.json` (se conservan las últimas 12) y la carpeta `fotos` si activas su respaldo.
+
+Instalación:
+1. En Drive, entra a la carpeta **GYM App** → **Nuevo → Más → Google Apps Script**. Ponle de nombre "Gym respaldo".
+2. Borra el código que trae y pega el de `sync-apps-script.gs`. También puedes copiarlo desde la app: **Ajustes → Copiar el código del script**. Guarda.
+3. Arriba, en el selector de funciones, elige **crearClave** y presiona **Ejecutar**. Google te pide permiso para usar tu Drive; como el script es tuyo, aparece "Google no verificó esta app": entra a *Configuración avanzada* → *Ir a Gym respaldo*. En el registro de ejecución aparece `Tu clave: ...`. Cópiala.
 4. **Implementar → Nueva implementación** → tipo **Aplicación web**. Ejecutar como: **Yo**. Quién tiene acceso: **Cualquier persona**. Implementa y copia la URL que termina en `/exec`.
-5. En la app: **Ajustes → Respaldo en Google Drive**, pega la URL y la clave, y toca **Conectar**.
+5. En la app: **Ajustes → Respaldo en Google Drive**. Usa **Pegar** en cada campo (URL y clave) y toca **Conectar**. Lo que pegas se guarda aunque salgas de la app a copiar el otro dato. Con **Copiar URL** y **Copiar clave** los pasas a otro celular.
 
 Cómo se comporta:
 - Sin señal registras normal y todo se guarda en el celular. Cuando vuelve la señal, los cambios suben solos (al terminar un entrenamiento, al abrir la app o al recuperar señal).
 - Las fotos son opcionales: activa "Respaldar también las fotos" en Ajustes. Mejor con wifi la primera vez.
 - Si cambias de celular, instala la app, conecta el mismo script y la app te ofrece traer tu respaldo.
-- Si Drive y el celular no coinciden, la app te pregunta cuál conservar. Drive guarda además una copia del día anterior.
-- Si algún día editas el script, usa **Implementar → Gestionar implementaciones → editar → Nueva versión** para que la URL no cambie.
+- Si Drive y el celular no coinciden, la app te pregunta cuál conservar.
+- Si actualizas el script: pega el código nuevo, guarda y ve a **Implementar → Gestionar implementaciones → lápiz → Versión: Nueva versión → Implementar**. Así la URL y la clave no cambian.
+
+Nota para quien edite la app: `index.html` trae una copia del script dentro de `<script id="gs-code">` para el botón "Copiar el código del script". Si cambias `sync-apps-script.gs`, actualiza también esa copia.
 
 ## Actualizar
-Cuando cambies archivos, sube el número en `sw.js` (ahora está en `gym-v3`; la siguiente sería `gym-v4`). El celular baja la versión nueva la siguiente vez que abras la app con señal, y la usa a partir de la apertura siguiente.
+Cuando cambies archivos, sube el número en `sw.js` (ahora está en `gym-v4`; la siguiente sería `gym-v5`). El celular baja la versión nueva la siguiente vez que abras la app con señal, y la usa a partir de la apertura siguiente.
 
 ## A tener en cuenta
 - Si no conectas Drive, tus datos viven solo en ese celular: si borras la app de inicio o los datos de Safari, se pierden. Conecta Drive o exporta un respaldo de vez en cuando.

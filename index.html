@@ -115,6 +115,222 @@ body.flash main{animation:fl .5s 3}@keyframes fl{50%{background:rgba(255,107,53,
 <div id="modal" hidden></div>
 <div id="toast"></div>
 <input type="file" id="importFile" accept="application/json,.json" hidden>
+<script type="text/plain" id="gs-code">/**
+ * Respaldo en Google Drive para la app "Gym".
+ * Guarda tus datos en la carpeta "GYM App/Data" de tu Drive:
+ *  - gym-datos.json: tus datos al día.
+ *  - gym-datos-dia-anterior.json: la versión del día anterior, por si acaso.
+ *  - gym-AAAA-semanaNN.json: una copia por semana (se conservan las últimas 12).
+ *  - fotos/: tus fotos de progreso, si activas su respaldo en la app.
+ * Solo responde si la app le manda tu clave secreta (se crea con la función crearClave).
+ *
+ * Instalación:
+ *  1. En Drive, dentro de la carpeta GYM App: Nuevo → Más → Google Apps Script.
+ *     Borra lo que trae, pega este código y guarda.
+ *  2. Elige la función crearClave arriba y presiona Ejecutar. Autoriza con tu cuenta.
+ *     En el registro aparece "Tu clave: ...". Cópiala.
+ *  3. Implementar → Nueva implementación → Aplicación web.
+ *     Ejecutar como: Yo. Quién tiene acceso: Cualquier persona. Copia la URL que termina en /exec.
+ *  4. En la app: Ajustes → Respaldo en Google Drive → pega la URL y la clave.
+ *
+ * Si ya lo tenías instalado y solo lo actualizas: pega este código, guarda y luego
+ * Implementar → Gestionar implementaciones → lápiz → Versión: Nueva versión → Implementar.
+ * Así la URL y la clave no cambian.
+ */
+const APP_FOLDER = 'GYM App';
+const DATA_FOLDER = 'Data';
+const FILE_NAME = 'gym-datos.json';
+const BACKUP_NAME = 'gym-datos-dia-anterior.json';
+const WEEKLY_KEEP = 12; // copias semanales que se conservan
+
+function crearClave() {
+  const props = PropertiesService.getScriptProperties();
+  let key = props.getProperty('SYNC_KEY');
+  if (!key) {
+    key = Utilities.getUuid().replace(/-/g, '');
+    props.setProperty('SYNC_KEY', key);
+  }
+  const folder = getFolder_(); // busca GYM App/Data (la crea si falta) y pide el permiso de Drive
+  Logger.log('Tu clave: ' + key);
+  Logger.log('Tus datos se guardan en: ' + APP_FOLDER + '/' + folder.getName() + '. Si vuelves a ejecutar crearClave, la clave no cambia.');
+  return key;
+}
+
+function doPost(e) {
+  let req;
+  try { req = JSON.parse(e.postData.contents); } catch (err) { return reply_({ ok: false, error: 'bad_request' }); }
+  const props = PropertiesService.getScriptProperties();
+  const secret = props.getProperty('SYNC_KEY');
+  if (!secret) return reply_({ ok: false, error: 'no_key_set' });
+  if (!req || req.key !== secret) return reply_({ ok: false, error: 'bad_key' });
+
+  switch (req.action) {
+    case 'get': {
+      const file = getFile_('FILE_ID', FILE_NAME, false);
+      return reply_({ ok: true, data: file ? read_(file) : null });
+    }
+    case 'put': {
+      if (!req.data || typeof req.data !== 'object') return reply_({ ok: false, error: 'bad_request' });
+      const lock = LockService.getScriptLock();
+      lock.waitLock(20000);
+      try {
+        const file = getFile_('FILE_ID', FILE_NAME, true);
+        const current = read_(file);
+        const curAt = current && current.savedAt ? current.savedAt : 0;
+        // Si Drive cambió desde la última vez que este celular respaldó, avisa en vez de sobrescribir.
+        if (!req.force && curAt && curAt !== (req.base || 0) && curAt !== req.data.savedAt) {
+          return reply_({ ok: false, conflict: true, remoteSavedAt: curAt });
+        }
+        // Una vez al día guarda la versión anterior en un segundo archivo, por si acaso.
+        const day = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+        if (current && props.getProperty('BACKUP_DAY') !== day) {
+          getFile_('BACKUP_ID', BACKUP_NAME, true).setContent(JSON.stringify(current));
+          props.setProperty('BACKUP_DAY', day);
+        }
+        file.setContent(JSON.stringify(req.data));
+        // La primera sincronización de cada semana guarda una copia semanal. Si falla, la sincronización sigue.
+        try { weeklyCopy_(req.data); } catch (err) { Logger.log('Copia semanal: ' + err); }
+        return reply_({ ok: true, savedAt: req.data.savedAt || 0 });
+      } finally {
+        lock.releaseLock();
+      }
+    }
+    case 'photo_list': {
+      const out = [];
+      const it = photosFolder_().getFiles();
+      while (it.hasNext()) {
+        const f = it.next();
+        if (f.isTrashed()) continue;
+        let meta = {};
+        try { meta = JSON.parse(f.getDescription() || '{}'); } catch (err) {}
+        out.push({ id: f.getName().replace(/\.jpg$/, ''), date: meta.date || 0, entryId: meta.entryId || null });
+      }
+      return reply_({ ok: true, photos: out });
+    }
+    case 'photo_put': {
+      if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
+      const m = /^data:(image\/[a-z]+);base64,(.+)$/.exec(req.data || '');
+      if (!m) return reply_({ ok: false, error: 'bad_request' });
+      trashByName_(req.id + '.jpg');
+      const blob = Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], req.id + '.jpg');
+      photosFolder_().createFile(blob).setDescription(JSON.stringify({ date: req.date || 0, entryId: req.entryId || null }));
+      return reply_({ ok: true });
+    }
+    case 'photo_get': {
+      if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
+      const it = photosFolder_().getFilesByName(req.id + '.jpg');
+      while (it.hasNext()) {
+        const f = it.next();
+        if (f.isTrashed()) continue;
+        const b = f.getBlob();
+        return reply_({ ok: true, data: 'data:' + (b.getContentType() || 'image/jpeg') + ';base64,' + Utilities.base64Encode(b.getBytes()) });
+      }
+      return reply_({ ok: false, error: 'not_found' });
+    }
+    case 'photo_del': {
+      if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
+      trashByName_(req.id + '.jpg');
+      return reply_({ ok: true });
+    }
+  }
+  return reply_({ ok: false, error: 'bad_request' });
+}
+
+function weeklyCopy_(data) {
+  const props = PropertiesService.getScriptProperties();
+  const ymd = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd').split('-').map(Number);
+  const w = isoWeek_(ymd[0], ymd[1], ymd[2]);
+  const tag = w.year + '-semana' + (w.week < 10 ? '0' : '') + w.week;
+  if (props.getProperty('WEEKLY_TAG') === tag) return;
+  const folder = getFolder_();
+  const name = 'gym-' + tag + '.json';
+  const same = folder.getFilesByName(name);
+  if (same.hasNext()) same.next().setContent(JSON.stringify(data));
+  else folder.createFile(name, JSON.stringify(data), MimeType.PLAIN_TEXT);
+  props.setProperty('WEEKLY_TAG', tag);
+  // Deja solo las últimas WEEKLY_KEEP copias (las viejas van a la papelera, 30 días para recuperarlas).
+  const re = /^gym-\d{4}-semana\d{2}\.json$/;
+  const list = [];
+  const it = folder.getFiles();
+  while (it.hasNext()) { const f = it.next(); if (re.test(f.getName())) list.push(f); }
+  list.sort((a, b) => a.getName() < b.getName() ? 1 : -1);
+  list.slice(WEEKLY_KEEP).forEach(f => f.setTrashed(true));
+}
+
+// Semana ISO (lunes a domingo; la semana 1 es la que trae el primer jueves del año).
+function isoWeek_(y, m, d) {
+  const t = new Date(Date.UTC(y, m - 1, d));
+  const dow = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - dow);
+  const y1 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+  return { year: t.getUTCFullYear(), week: Math.ceil(((t - y1) / 86400000 + 1) / 7) };
+}
+
+function doGet() {
+  return reply_({ ok: true, app: 'gym-sync' });
+}
+
+function validId_(id) { return typeof id === 'string' && /^[a-z0-9]{4,40}$/i.test(id); }
+
+function trashByName_(name) {
+  const it = photosFolder_().getFilesByName(name);
+  while (it.hasNext()) it.next().setTrashed(true);
+}
+
+// Carpeta GYM App/Data. Usa la carpeta GYM App que ya tienes; si no la encuentra, la crea.
+function getFolder_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('DATA_FOLDER_ID');
+  if (id) {
+    try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (err) {}
+  }
+  const app = firstFolder_(DriveApp.getFoldersByName(APP_FOLDER)) || DriveApp.createFolder(APP_FOLDER);
+  const data = firstFolder_(app.getFoldersByName(DATA_FOLDER)) || app.createFolder(DATA_FOLDER);
+  props.setProperty('DATA_FOLDER_ID', data.getId());
+  return data;
+}
+
+function firstFolder_(it) {
+  while (it.hasNext()) { const f = it.next(); if (!f.isTrashed()) return f; }
+  return null;
+}
+
+function photosFolder_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('PHOTOS_ID');
+  if (id) {
+    try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (err) {}
+  }
+  const f = getFolder_().createFolder('fotos');
+  props.setProperty('PHOTOS_ID', f.getId());
+  return f;
+}
+
+function getFile_(prop, name, create) {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty(prop);
+  if (id) {
+    try { const f = DriveApp.getFileById(id); if (!f.isTrashed()) return f; } catch (err) {}
+  }
+  if (!create) return null;
+  const f = getFolder_().createFile(name, 'null', MimeType.PLAIN_TEXT);
+  props.setProperty(prop, f.getId());
+  return f;
+}
+
+function read_(file) {
+  try {
+    const d = JSON.parse(file.getBlob().getDataAsString() || 'null');
+    return d && typeof d === 'object' && d.version ? d : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function reply_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+</script>
 <script>
 'use strict';
 /* ===================== utilidades ===================== */
@@ -537,15 +753,20 @@ function vSettings() {
     <div class="row gap"><div class="stepper grow"><button data-a="rest" data-d="-15">−</button><input value="${mmss(st.rest)}" readonly><button data-a="rest" data-d="15">+</button></div></div>
     <label class="switch"><span>Sonido al terminar</span><input type="checkbox" data-in="sound" ${st.sound ? 'checked' : ''}></label>
     <label class="switch"><span>Mantener la pantalla encendida mientras entrenas</span><input type="checkbox" data-in="wake" ${st.wake ? 'checked' : ''}></label></div>
-  <div class="card"><b>Respaldo en Google Drive</b><p class="muted small">Con señal, tus datos suben solos a la carpeta "Gym app" de tu Drive. Sin señal todo se sigue guardando en el celular y sube después. Los pasos para crear el script están en el README.</p>
+  <div class="card"><b>Respaldo en Google Drive</b><p class="muted small">Con señal, tus datos suben solos a la carpeta "Gym app" de tu Drive. Sin señal todo se sigue guardando en el celular y sube después. Tus datos quedan en GYM App/Data, con una copia del día anterior y una por semana.</p>
     <p id="syncStatus" class="small ${S.sync.conflict || S.sync.err ? 'acc' : 'muted'}">${esc(syncStatusText())}</p>
-    <label class="field">URL del script<input id="sy_url" value="${esc(S.sync.url)}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <label class="field">Clave<input id="sy_key" value="${esc(S.sync.key)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    ${S.syncDraft ? '<p class="xs acc">Tienes cambios sin guardar en la URL o la clave. Toca el botón de abajo para guardarlos.</p>' : ''}
+    <label class="field">URL del script<input id="sy_url" value="${esc((S.syncDraft || S.sync).url)}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    <div class="row gap"><button class="btn sm grow" data-a="pasteField" data-f="sy_url">Pegar</button><button class="btn sm grow" data-a="copyField" data-f="sy_url">Copiar URL</button></div>
+    <label class="field">Clave<input id="sy_key" value="${esc((S.syncDraft || S.sync).key)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    <div class="row gap"><button class="btn sm grow" data-a="pasteField" data-f="sy_key">Pegar</button><button class="btn sm grow" data-a="copyField" data-f="sy_key">Copiar clave</button></div>
     <button class="btn ${syncReady() ? '' : 'primary'} wide" data-a="syncSave">${syncReady() ? 'Guardar y probar de nuevo' : 'Conectar'}</button>
     ${syncReady() ? `<label class="switch"><span>Respaldar solo cuando haya señal</span><input type="checkbox" data-in="syncAuto" ${S.sync.auto ? 'checked' : ''}></label>
     <label class="switch"><span>Respaldar también las fotos (usa más datos)</span><input type="checkbox" data-in="syncPhotos" ${S.sync.photos ? 'checked' : ''}></label>
     <div class="row gap"><button class="btn primary grow" data-a="syncNow">Respaldar ahora</button><button class="btn grow" data-a="syncRestore">Traer de Drive</button></div>
-    <button class="btn ghost wide" data-a="syncOff">Desconectar este celular</button>` : ''}</div>
+    <button class="btn ghost wide" data-a="syncOff">Desconectar este celular</button>` : ''}
+    <button class="btn ghost wide" data-a="copyGs">Copiar el código del script</button>
+    <p class="muted xs">Para instalarlo o actualizarlo en script.google.com. Lo que escribes aquí se guarda aunque salgas de la app a copiar algo.</p></div>
   <div class="card"><b>Respaldo en archivo</b><p class="muted small">Además puedes exportar un archivo con tus datos y guardarlo en Archivos o en tu nube.</p>
     <label class="switch"><span>Incluir fotos (archivo más pesado)</span><input type="checkbox" id="withPhotos"></label>
     <button class="btn wide" data-a="export">Exportar respaldo</button>
@@ -554,7 +775,7 @@ function vSettings() {
   <div class="card"><b>Biblioteca de ejercicios</b><p class="muted small">${Object.keys(S.exercises).length} ejercicios. Tócalos para editar nombre, unidad, rango de reps o descanso.</p>
     ${Object.values(S.exercises).sort((a, b) => a.name.localeCompare(b.name)).map(ex => `<div class="list-line" data-a="editEx" data-x="${ex.id}" style="cursor:pointer"><span>${esc(ex.name)}</span><span class="muted xs">${MUS[ex.muscle]}${ex.type === 'w' ? ' · ' + ex.unit : ''}</span></div>`).join('')}</div>
   <button class="btn danger wide" data-a="reset">Restablecer la app</button>
-  <p class="muted xs" style="text-align:center">Gym v3 · funciona sin internet</p>`;
+  <p class="muted xs" style="text-align:center">Gym v4 · funciona sin internet</p>`;
 }
 
 /* ===================== modal / toast ===================== */
@@ -694,7 +915,7 @@ function comparePhotos() {
 
 /* ===================== respaldo ===================== */
 async function exportBackup() {
-  const withPhotos = $('#withPhotos')?.checked; const data = { app: 'gym', version: 1, exportedAt: new Date().toISOString(), state: { ...S, active: null, sync: undefined } };
+  const withPhotos = $('#withPhotos')?.checked; const data = { app: 'gym', version: 1, exportedAt: new Date().toISOString(), state: { ...S, active: null, sync: undefined, syncDraft: undefined } };
   if (withPhotos) { const ps = await idb.all(); data.photos = await Promise.all(ps.map(async p => ({ id: p.id, date: p.date, entryId: p.entryId, data: await blobToDataURL(p.blob) }))); }
   const name = `gym-respaldo-${isoDay(Date.now())}.json`; const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
   try { const file = new File([blob], name, { type: 'application/json' }); if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); return; } } catch (e) { if (e.name === 'AbortError') return; }
@@ -704,7 +925,7 @@ async function importBackup(file) {
   try {
     const data = JSON.parse(await file.text()); if (data.app !== 'gym' || !data.state || !data.state.v) throw new Error('formato');
     if (!confirm('Esto reemplaza todos tus datos actuales por los del respaldo. ¿Continuar?')) return;
-    const keep = S.sync; S = migrate(data.state); S.sync = keep; S.active = null; save(true);
+    const keep = S.sync, kd = S.syncDraft; S = migrate(data.state); S.sync = keep; S.syncDraft = kd; S.active = null; save(true);
     if (data.photos) { await idb.clear(); for (const p of data.photos) { const blob = await (await fetch(p.data)).blob(); await idb.put({ id: p.id, date: p.date, entryId: p.entryId, blob }); } }
     await loadPhotos(); go('train'); toast('Respaldo importado');
   } catch (e) { toast('Ese archivo no es un respaldo válido'); }
@@ -735,7 +956,7 @@ function errMsg(e) {
 const syncReady = () => !!(S.sync.url && S.sync.key);
 const dirty = () => S.savedAt > S.sync.pushed || S.sync.delPhotos.length > 0;
 function scheduleSync() { if (!syncReady() || !S.sync.auto || S.active) return; clearTimeout(syncT); syncT = setTimeout(() => syncNow({ auto: true }), 8000); }
-function payload() { const st = JSON.parse(JSON.stringify(S)); delete st.sync; st.active = null; return { version: 1, app: 'gym', savedAt: S.savedAt, state: st }; }
+function payload() { const st = JSON.parse(JSON.stringify(S)); delete st.sync; delete st.syncDraft; st.active = null; return { version: 1, app: 'gym', savedAt: S.savedAt, state: st }; }
 function syncStatusText() {
   const c = S.sync; if (!syncReady()) return 'Sin conectar';
   if (syncing) return 'Respaldando…';
@@ -785,18 +1006,33 @@ async function restoreFromDrive(ask = true) {
     const r = await api({ action: 'get' }); if (!r.ok) throw new Error(r.error || 'error');
     if (!r.data || !r.data.state) { toast('Todavía no hay respaldo en Drive'); return; }
     if (ask && !confirm(`Esto reemplaza los datos de este celular por el respaldo de Drive del ${fmtDT(r.data.savedAt)}. ¿Continuar?`)) return;
-    const keep = S.sync; S = migrate(r.data.state); S.sync = keep; S.active = null; S.savedAt = r.data.savedAt;
+    const keep = S.sync; S = migrate(r.data.state); S.sync = keep; S.syncDraft = null; S.active = null; S.savedAt = r.data.savedAt;
     Object.assign(keep, { base: r.data.savedAt, pushed: r.data.savedAt, conflict: false, err: '', last: Date.now() }); saveMeta();
     closeModal(); go('train'); toast('Datos traídos desde Drive');
     if (keep.photos) { syncing = true; try { await syncPhotos(); } catch (e) { keep.err = errMsg(e); saveMeta(); } finally { syncing = false; } }
   } catch (e) { S.sync.err = errMsg(e); saveMeta(); updSyncUI(); toast(S.sync.err); }
+}
+function saveSyncDraft() {
+  const u = $('#sy_url'), k = $('#sy_key'); if (!u || !k) return;
+  const d = { url: u.value, key: k.value };
+  S.syncDraft = (d.url.trim() === S.sync.url && d.key.trim() === S.sync.key) ? null : d; saveMeta();
+}
+async function copyText(t, label, done) {
+  if (!t) { toast('No hay nada que copiar'); return; }
+  try { await navigator.clipboard.writeText(t); toast(done || label + ' copiada'); }
+  catch (e) { modal(`<h2>${esc(label)}</h2><p class="muted small">Mantén presionado para seleccionar y copiar.</p><textarea readonly>${esc(t)}</textarea>`); }
+}
+async function pasteInto(id) {
+  const el = document.getElementById(id); if (!el) return;
+  try { const t = (await navigator.clipboard.readText()).trim(); if (!t) { toast('El portapapeles está vacío'); return; } el.value = t; saveSyncDraft(); toast('Pegado'); }
+  catch (e) { el.focus(); toast('Mantén presionado el campo y elige Pegar'); }
 }
 async function connectDrive() {
   const url = $('#sy_url').value.trim(), key = $('#sy_key').value.trim();
   if (!SYNC_RE.test(url)) { toast('La URL debe empezar con https://script.google.com/macros/s/ y terminar en /exec'); return; }
   if (!key) { toast('Pega la clave que te dio crearClave'); return; }
   const changed = url !== S.sync.url;
-  Object.assign(S.sync, { url, key, err: '' }); if (changed) Object.assign(S.sync, { base: 0, pushed: 0, last: 0, conflict: false }); saveMeta();
+  Object.assign(S.sync, { url, key, err: '' }); if (changed) Object.assign(S.sync, { base: 0, pushed: 0, last: 0, conflict: false }); S.syncDraft = null; saveMeta();
   $('#syncStatus').textContent = 'Probando conexión…';
   try {
     const r = await api({ action: 'get' }); if (!r.ok) throw new Error(r.error || 'error');
@@ -908,7 +1144,10 @@ document.addEventListener('click', async ev => {
     case 'syncNow': syncNow(); break;
     case 'syncRestore': restoreFromDrive(); break;
     case 'syncForce': closeModal(); S.sync.conflict = false; saveMeta(); syncNow({ force: true }); break;
-    case 'syncOff': if (confirm('¿Desconectar el respaldo en Drive? Tus datos siguen en el celular y en Drive.')) { Object.assign(S.sync, { url: '', key: '', base: 0, pushed: 0, last: 0, err: '', conflict: false }); saveMeta(); render(); } break;
+    case 'syncOff': if (confirm('¿Desconectar el respaldo en Drive? Tus datos siguen en el celular y en Drive.')) { Object.assign(S.sync, { url: '', key: '', base: 0, pushed: 0, last: 0, err: '', conflict: false }); S.syncDraft = null; saveMeta(); render(); } break;
+    case 'copyField': copyText(($('#' + d.f)?.value || '').trim(), d.f === 'sy_url' ? 'URL' : 'Clave'); break;
+    case 'pasteField': pasteInto(d.f); break;
+    case 'copyGs': copyText(document.getElementById('gs-code').textContent.trim() + '\n', 'Código del script', 'Código del script copiado. Pégalo en script.google.com'); break;
     case 'import': $('#importFile').click(); break;
     case 'reset': if (confirm('Esto borra tu historial, medidas y fotos, y vuelve a cargar tus rutinas iniciales. ¿Seguro?') && confirm('Última confirmación: ¿borrar todo?')) { await idb.clear().catch(() => { }); localStorage.removeItem(LS); S = seed(); save(true); await loadPhotos(); go('train'); toast('App restablecida'); } break;
   }
@@ -916,6 +1155,7 @@ document.addEventListener('click', async ev => {
 document.addEventListener('input', ev => {
   const el = ev.target;
   if (el.id === 'pq') { renderPick(el.value); return; }
+  if (el.id === 'sy_url' || el.id === 'sy_key') { saveSyncDraft(); return; }
   const d = el.dataset; if (!d.in) return;
   if (d.in === 'rtname') { const rt = S.routines.find(r => r.id === UI.param); if (rt) rt.name = el.value; save(); return; }
   if (d.in === 'syncAuto') { S.sync.auto = el.checked; saveMeta(); if (el.checked) syncNow({ auto: true }); return; }
