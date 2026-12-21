@@ -15,7 +15,7 @@ App para registrar tus entrenamientos desde el celular. Funciona sin señal y gu
 - **Respaldo**: automático en tu Google Drive cuando hay señal (fotos opcionales), y también exportar e importar un archivo.
 
 ## Publicar con GitHub Pages
-1. En tu repositorio `JM05/gym-app` (debe ser público para que GitHub Pages funcione gratis), sube estos archivos sueltos, con la carpeta `icons`: `index.html`, `sw.js`, `manifest.json`, `sync-apps-script.gs`, `README.md`, `icons/icon-192.png`, `icons/icon-512.png`. El zip no hace falta subirlo.
+1. En tu repositorio `JM05/gym-app` (debe ser público para que GitHub Pages funcione gratis), sube estos archivos sueltos, todos en la raíz, sin carpetas: `index.html`, `sw.js`, `manifest.json`, `sync-apps-script.gs`, `README.md`, `icon-192.png`, `icon-512.png`. El zip no hace falta subirlo.
 2. En el repositorio entra a **Settings → Pages**. En "Branch" elige `main` y la carpeta `/ (root)`, y guarda.
 3. En un par de minutos queda en `https://jm05.github.io/gym-app/`.
 4. Ábrela en Safari del iPhone → Compartir → **Agregar a inicio**. Ábrela una vez con señal; desde ahí funciona sin internet.
