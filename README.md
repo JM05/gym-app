@@ -3,6 +3,8 @@
 App para registrar tus entrenamientos desde el celular. Funciona sin señal y guarda todo en tu teléfono.
 
 ## Qué hace
+- **Hoy**: la pantalla de inicio. Te dice qué rutina toca (o que descansas), tu racha de entrenos seguidos (los días de descanso de tu plan no la cortan), cómo vas en la semana, qué ejercicios te toca subir de peso, el resumen de lo que hiciste hoy y tu historial: totales, últimos 30 días, último récord y un calendario de las últimas 4 semanas.
+- **Entrenar más ligero**: durante el entreno solo está abierto el ejercicio en el que vas; los demás quedan en una línea con su avance. Al terminar todas las series de uno, se abre el siguiente.
 - **Plan semanal**: cada día de la semana tiene su rutina (empieza como Lun Push, Mar Pull, Mié Legs, Vie Chest/back/abs; cámbialo en "Editar semana base"). Si un día no puedes, "Hoy no puedo" pasa esa rutina a mañana y recorre las siguientes un día hasta tu próximo descanso. Si ayer no registraste la rutina que tocaba, la app te ofrece recorrer desde ayer.
 - **Tus 4 rutinas precargadas** (Push, Pull, Legs, Chest/back/abs) con los pesos de tu última vez. Puedes renombrar, agregar, quitar y reordenar ejercicios, y cambiar el número de series.
 - **Registro por serie**: peso × reps con botones − / +, y "Anterior" para ver lo que hiciste la vez pasada.
@@ -47,7 +49,7 @@ Cómo se comporta:
 Nota para quien edite la app: `index.html` trae una copia del script dentro de `<script id="gs-code">` para el botón "Copiar el código del script". Si cambias `sync-apps-script.gs`, actualiza también esa copia.
 
 ## Actualizar
-Cuando cambies archivos, sube el número en `sw.js` (ahora está en `gym-v4`; la siguiente sería `gym-v5`). El celular baja la versión nueva la siguiente vez que abras la app con señal, y la usa a partir de la apertura siguiente.
+Cuando cambies archivos, sube el número en `sw.js` (ahora está en `gym-v5`; la siguiente sería `gym-v6`). El celular baja la versión nueva la siguiente vez que abras la app con señal, y la usa a partir de la apertura siguiente.
 
 ## A tener en cuenta
 - Si no conectas Drive, tus datos viven solo en ese celular: si borras la app de inicio o los datos de Safari, se pierden. Conecta Drive o exporta un respaldo de vez en cuando.
