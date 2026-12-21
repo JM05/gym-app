@@ -128,7 +128,6 @@ body.flash main{animation:fl .5s 3}@keyframes fl{50%{background:rgba(255,107,53,
 <nav id="tabs"></nav>
 <div id="modal" hidden></div>
 <div id="toast"></div>
-<input type="file" id="importFile" accept="application/json,.json" hidden>
 <script type="text/plain" id="gs-code">/**
  * Respaldo en Google Drive para la app "Gym".
  * Guarda tus datos en la carpeta "GYM App/Data" de tu Drive:
@@ -409,7 +408,7 @@ const SEED = [
 ];
 
 function seed() {
-  const st = { v: 1, settings: { unit: 'kg', rest: 90, sound: true, wake: true }, exercises: {}, routines: [], sessions: [], body: [], active: null };
+  const st = { v: 1, seed: true, settings: { unit: 'kg', rest: 90, sound: true, wake: true }, exercises: {}, routines: [], sessions: [], body: [], active: null, del: {} };
   SEED.forEach(r => {
     const rt = { id: uid(), name: r.name, items: [] };
     const sess = { id: uid(), routineId: rt.id, name: r.name, start: r.date || null, end: r.end || null, imported: true, entries: [] };
@@ -434,17 +433,28 @@ function load() {
   try { const s = JSON.parse(localStorage.getItem(LS)); if (s && s.v) return migrate(s); } catch (e) { }
   return migrate(seed());
 }
-function defaultPlan(s) { const r = s.routines.map(x => x.id); return { base: [r[0] || null, r[1] || null, r[2] || null, null, r[3] || null, null, null], over: {}, skip: {} }; }
+function defaultPlan(s) { const r = s.routines.map(x => x.id); return { v: 2, base: [r[0] || null, r[1] || null, r[2] || null, null, r[3] || null, null, null], seq: r.slice(0, 4), over: {}, skip: {}, pair: {} }; }
 function migrate(s) {
   if (!s.plan) s.plan = defaultPlan(s); s.plan.over = s.plan.over || {}; s.plan.skip = s.plan.skip || {}; s.plan.since = s.plan.since || isoDay(Date.now());
+  // Plan v2: la semana es tu secuencia de rutinas puesta en orden sobre tus días de entreno.
+  // over[día] = 'R' (descansa ese día) o 'T' (entrena ese día). Los cambios viejos de hoy en adelante se quitan.
+  if ((s.plan.v || 1) < 2) {
+    const t = isoDay(Date.now()), no = {};
+    Object.entries(s.plan.over).forEach(([k, v]) => { if (k < t) no[k] = v ? 'T' : 'R'; });
+    s.plan.over = no;
+    if (!Array.isArray(s.plan.seq)) { const seq = []; s.plan.base.forEach(id => { if (id && !seq.includes(id) && s.routines.some(r => r.id === id)) seq.push(id); }); s.plan.seq = seq; }
+    s.plan.v = 2;
+  }
+  s.plan.pair = s.plan.pair || {};
   s.savedAt = s.savedAt || Date.now();
+  s.del = s.del || {}; const old = Date.now() - 120 * DAY; Object.keys(s.del).forEach(id => { if (s.del[id] < old) delete s.del[id]; });
   s.sync = Object.assign({ url: '', key: '', auto: true, photos: false, base: 0, pushed: 0, last: 0, err: '', conflict: false, remoteAt: 0, delPhotos: [] }, s.sync || {});
   const cut = isoDay(Date.now() - 40 * DAY); ['over', 'skip'].forEach(m => Object.keys(s.plan[m]).forEach(k => { if (k < cut) delete s.plan[m][k]; }));
   return s;
 }
 let saveT;
 function save(now, meta) {
-  if (!meta) S.savedAt = Date.now();
+  if (!meta) { S.savedAt = Date.now(); delete S.seed; }
   clearTimeout(saveT); const f = () => { try { localStorage.setItem(LS, JSON.stringify(S)); } catch (e) { toast('No se pudo guardar: memoria llena'); } }; now ? f() : (saveT = setTimeout(f, 300));
   if (!meta && typeof scheduleSync === 'function') scheduleSync();
 }
@@ -493,14 +503,40 @@ const wdOf = k => (new Date(k + 'T12:00').getDay() + 6) % 7;
 const rname = id => S.routines.find(r => r.id === id)?.name || '';
 const shortName = n => n.replace(/\s*\(.*$/, '').trim().slice(0, 10);
 const fmtLong = k => new Date(k + 'T12:00').toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' });
-function planFor(k) { const v = (k in S.plan.over) ? S.plan.over[k] : S.plan.base[wdOf(k)]; return v && S.routines.some(r => r.id === v) ? v : null; }
+const planSeq = () => (S.plan.seq || []).filter(id => S.routines.some(r => r.id === id));
+function isTrain(k) { const o = S.plan.over[k]; if (o === 'R') return false; if (o === 'T') return true; return !!S.plan.base[wdOf(k)]; }
+// La semana (lunes a domingo) reparte tu secuencia de rutinas, en orden, sobre los días que entrenas.
+function weekPlan(k) {
+  const mon = addDays(k, -wdOf(k)), seq = planSeq(), out = {}; let pos = 0;
+  for (let i = 0; i < 7; i++) { const d = addDays(mon, i); out[d] = isTrain(d) && pos < seq.length ? seq[pos++] : null; }
+  out._left = seq.slice(pos); return out;
+}
+function planFor(k) { return weekPlan(k)[k] || null; }
 const doneOn = k => S.sessions.some(s => s.start && isoDay(s.start) === k);
-// Mueve la rutina de este día al siguiente, empujando las que siguen, hasta llenar el próximo día de descanso.
+const sundayOf = k => addDays(k, 6 - wdOf(k));
+// Descansar un día: las rutinas que siguen se recorren un día, y el próximo descanso de la semana pasa a ser de entreno.
 function shiftFrom(k) {
-  let carry = planFor(k); if (!carry) return null; const moved = carry;
-  S.plan.over[k] = null;
-  for (let i = 1; i <= 7; i++) { const d = addDays(k, i); const cur = planFor(d); S.plan.over[d] = carry; if (!cur) { save(true); return { moved, to: d, dropped: null }; } carry = cur; }
-  save(true); return { moved, to: addDays(k, 1), dropped: carry };
+  const moved = planFor(k); if (!moved) return null;
+  if (S.plan.over[k] === 'T' && !S.plan.base[wdOf(k)]) { unsetDay(k); }
+  else {
+    S.plan.over[k] = 'R';
+    for (let d = addDays(k, 1); d <= sundayOf(k); d = addDays(d, 1)) if (!isTrain(d)) { S.plan.over[d] = 'T'; S.plan.pair[k] = d; break; }
+  }
+  save(true); const wp = weekPlan(k);
+  return { moved, to: Object.keys(wp).find(d => d !== '_left' && d > k && wp[d] === moved) || null, dropped: wp._left.length ? wp._left[wp._left.length - 1] : null };
+}
+// Entrenar un día de descanso: las rutinas que siguen se adelantan un día.
+function trainOn(k) {
+  if (S.plan.over[k] === 'R') { unsetDay(k); save(true); return; }
+  S.plan.over[k] = 'T';
+  for (let d = sundayOf(k); d > k; d = addDays(d, -1)) if (isTrain(d) && !planFor(d) && S.plan.over[d] !== 'T') { S.plan.over[d] = 'R'; S.plan.pair[k] = d; break; }
+  save(true);
+}
+// Quita el cambio de un día y el que se hizo junto con él.
+function unsetDay(k) {
+  delete S.plan.over[k];
+  if (S.plan.pair[k]) { delete S.plan.over[S.plan.pair[k]]; delete S.plan.pair[k]; }
+  Object.keys(S.plan.pair).forEach(a => { if (S.plan.pair[a] === k) delete S.plan.pair[a]; });
 }
 function vPlan() {
   const t = todayKey(), mon = addDays(t, -wdOf(t)), days = [...Array(7)].map((_, k) => addDays(mon, k));
@@ -510,20 +546,27 @@ function vPlan() {
   return h;
 }
 function dayMenu(k) {
-  const p = planFor(k), t = todayKey(), changed = k in S.plan.over;
+  const p = planFor(k), t = todayKey(), changed = k in S.plan.over, past = k < t;
   modal(`<h2 style="text-transform:capitalize">${fmtLong(k)}</h2><p class="muted small">${p ? 'Toca: ' + esc(rname(p)) : 'Descanso'}${changed ? ' (cambiado)' : ''}</p>
   ${p && k === t && !S.active ? `<button class="btn primary wide" data-a="start" data-r="${p}">Empezar ${esc(rname(p))}</button>` : ''}
-  ${p && k >= t ? `<button class="btn wide" data-a="shift" data-k="${k}">Recorrer desde este día</button>` : ''}
-  <label class="field">Cambiar solo este día a<select id="dsel"><option value="">Descanso</option>${S.routines.map(r => `<option value="${r.id}" ${r.id === p ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>
-  <button class="btn wide" data-a="setDay" data-k="${k}">Guardar este día</button>
-  ${changed ? `<button class="btn ghost wide" data-a="resetDay" data-k="${k}">Volver a lo de la semana base</button>` : ''}`);
+  ${!past && p ? `<button class="btn wide" data-a="shift" data-k="${k}">Descansar este día</button><p class="muted xs">Las rutinas que siguen se recorren un día.</p>` : ''}
+  ${!past && !p ? `<button class="btn wide" data-a="trainDay" data-k="${k}">Entrenar este día</button><p class="muted xs">Las rutinas que siguen se adelantan un día.</p>` : ''}
+  ${changed ? `<button class="btn ghost wide" data-a="resetDay" data-k="${k}">Volver a como estaba en la semana base</button>` : ''}
+  ${past ? '<p class="muted small">Es un día pasado; los cambios se hacen de hoy en adelante.</p>' : ''}`);
 }
-function editWeek() {
-  const names = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
-  modal(`<h2>Semana base</h2><p class="muted small">Así se repite cada semana. Los cambios de un día o los recorridos se guardan aparte.</p>
-  ${names.map((n, i) => `<label class="field">${n}<select id="wk${i}"><option value="">Descanso</option>${S.routines.map(r => `<option value="${r.id}" ${r.id === S.plan.base[i] ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>`).join('')}
+const WEEKDAYS = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
+let wkDraft = null;
+function editWeek() { wkDraft = { train: [0, 1, 2, 3, 4, 5, 6].map(i => !!S.plan.base[i]), seq: planSeq() }; weekModal(); }
+function weekModal() {
+  const w = wkDraft, nT = w.train.filter(Boolean).length, others = S.routines.filter(r => !w.seq.includes(r.id));
+  modal(`<h2>Semana base</h2><p class="muted small">Elige qué días entrenas y el orden de tus rutinas. Las rutinas se acomodan en ese orden sobre tus días de entreno, cada semana.</p>
+  ${WEEKDAYS.map((n, i) => `<div class="switch"><span>${n}</span><div class="seg" style="width:190px"><button class="${w.train[i] ? 'on' : ''}" data-a="wkDay" data-i="${i}" data-v="1">Entreno</button><button class="${w.train[i] ? '' : 'on'}" data-a="wkDay" data-i="${i}" data-v="0">Descanso</button></div></div>`).join('')}
+  <div class="sec">Orden de rutinas</div>
+  ${w.seq.map((id, k) => `<div class="list-line"><span class="grow">${k + 1}. ${esc(rname(id))}</span><span class="row gap"><button class="icon" data-a="wkMove" data-k="${k}" data-d="-1">↑</button><button class="icon" data-a="wkMove" data-k="${k}" data-d="1">↓</button><button class="icon danger" data-a="wkDel" data-k="${k}">✕</button></span></div>`).join('')}
+  ${others.map(r => `<div class="list-line"><span class="grow muted">${esc(r.name)}</span><button class="btn sm" data-a="wkAdd" data-r="${r.id}">Agregar</button></div>`).join('')}
+  <p class="muted xs" style="margin-top:8px">${nT} días de entreno y ${w.seq.length} rutinas.${nT < w.seq.length ? ' Las últimas no caben en la semana.' : nT > w.seq.length ? ' Los días extra quedan libres.' : ''}</p>
   <button class="btn primary wide" data-a="saveWeek">Guardar semana</button>
-  <button class="btn ghost wide" data-a="clearOver">Quitar cambios y recorridos de las próximas semanas</button>`);
+  <button class="btn ghost wide" data-a="clearOver">Quitar los cambios de días de hoy en adelante</button>`);
 }
 
 /* ===================== diagnóstico por tendencia ===================== */
@@ -552,7 +595,7 @@ function diagnosis() {
   if (W) lines.push(`peso ${sgn(conv(W.d, 'kg', u))} ${u}`);
   if (F) lines.push(`grasa ${sgn(F.d)} puntos`);
   if (V) lines.push(`grasa visceral ${sgn(V.d)}`);
-  if (M) lines.push(`masa muscular ${sgn(conv(M.d, 'kg', u))} ${u}`);
+  if (M) lines.push(`músculo esquelético ${sgn(conv(M.d, 'kg', u))} ${u}`);
   if (Wa) lines.push(`cintura ${sgn(Wa.d)} cm`);
   if (!lines.length) return [{ k: 'info', tag, t: 'Cuando tengas unas semanas de entrenos y al menos 2 registros de medidas separados por 2 semanas, aquí verás si vas bien o si conviene cambiar algo.' }];
   const sUp = st && st.avg > 0.02, sDown = st && st.avg < -0.02, sFlat = st && !sUp && !sDown;
@@ -562,10 +605,10 @@ function diagnosis() {
   if (sUp && fDown) v.push({ k: 'up', t: 'Excelente: ganas fuerza y bajas grasa. No cambies nada.' });
   else if (sUp && !fUp) v.push({ k: 'up', t: 'Vas bien: ganas fuerza sin subir grasa. Sigue subiendo cargas.' });
   else if (fDown && !sDown) v.push({ k: 'up', t: 'Bajas grasa y mantienes la fuerza. Buen camino.' });
-  if (mUp && !fUp) v.push({ k: 'up', t: 'Tu masa muscular sube.' });
+  if (mUp && !fUp) v.push({ k: 'up', t: 'Tu músculo esquelético sube.' });
   if (fUp) v.push({ k: 'warn', t: 'Tu grasa subió. Sumar 1 o 2 sesiones de cardio y revisar tu alimentación suele corregirlo.' });
   if (sDown) v.push({ k: 'warn', t: 'Tu fuerza bajó. Revisa sueño y descanso, que comas suficiente, y considera una semana más ligera.' });
-  if (mDown && wDown) v.push({ k: 'warn', t: 'Bajas de peso pero también masa muscular. Baja más despacio y mantén las cargas pesadas.' });
+  if (mDown && wDown) v.push({ k: 'warn', t: 'Bajas de peso pero también músculo esquelético. Baja más despacio y mantén las cargas pesadas.' });
   if (sFlat && !fDown) v.push({ k: 'warn', t: 'Cuatro semanas sin avance claro. Cambia algo: más series para los músculos con poco volumen, otro rango de reps o variantes de ejercicio.' });
   if (st) { const lag = st.list.filter(x => x.pct < 0).map(x => x.ex.name); if (lag.length && !sDown) v.push({ k: 'warn', t: `Bajaron de fuerza: ${esc(lag.slice(0, 4).join(', '))}${lag.length > 4 ? '…' : ''}.` }); }
   if (!v.length) v.push({ k: 'info', t: 'Sin señales fuertes todavía. Sigue registrando para ver la tendencia.' });
@@ -588,7 +631,7 @@ function exSuggestion(ex) {
   return null;
 }
 function plannedSets() { const m = {}; S.routines.forEach(rt => rt.items.forEach(it => { const ex = S.exercises[it.ex]; if (ex && ex.type !== 'c') m[ex.muscle] = (m[ex.muscle] || 0) + it.sets; })); return m; }
-function bodySeries(field) { return S.body.filter(b => b[field] !== '' && b[field] != null).sort((a, b) => a.date - b.date); }
+function bodySeries(field) { if (field === 'imc') return S.body.filter(b => imcOf(b) != null).sort((a, b) => a.date - b.date); return S.body.filter(b => b[field] !== '' && b[field] != null).sort((a, b) => a.date - b.date); }
 function suggestions() {
   const out = diagnosis(); const used = new Set(); S.routines.forEach(r => r.items.forEach(i => used.add(i.ex)));
   // 1. progresión por ejercicio
@@ -617,13 +660,17 @@ function buildSummary() {
   Object.values(S.exercises).forEach(ex => { const h = historyOf(ex.id); if (!h.length) return; const last = h[h.length - 1]; let line = `- ${ex.name} [${MUS[ex.muscle]}]: ${fmtEntry(last.e, ex)} (${fmtDate(last.s.start)})`; if (ex.type === 'w') { const b = bestE1(last.e), f = bestE1(h[0].e); line += ` · 1RM est. ${fmtW(r05(conv(b, 'kg', ex.unit)))} ${ex.unit}`; if (h.length > 1) line += `, al inicio ${fmtW(r05(conv(f, 'kg', ex.unit)))} ${ex.unit} (${h.length} sesiones)`; } L.push(line); });
   const m = plannedSets(); L.push('', 'SERIES SEMANALES PLANEADAS POR MÚSCULO: ' + Object.entries(m).map(([g, n]) => `${MUS[g]} ${n}`).join(', '));
   const B = [...S.body].sort((a, b) => a.date - b.date).slice(-8);
-  if (B.length) { L.push('', 'MEDIDAS CORPORALES:'); B.forEach(b => L.push(`- ${fmtDate(b.date)}: ` + [b.weight !== '' && b.weight != null ? `peso ${fmtW(conv(b.weight, b.wu, u))} ${u}` : '', b.fat !== '' && b.fat != null ? `grasa ${b.fat}%` : '', b.visc !== '' && b.visc != null ? `grasa visceral ${b.visc}` : '', b.muscle !== '' && b.muscle != null ? `masa muscular ${fmtW(conv(b.muscle, b.wu, u))} ${u}` : '', ...['waist', 'hip', 'chest', 'arm', 'thigh'].filter(k => b[k] !== '' && b[k] != null).map(k => `${BODYF[k]} ${b[k]} cm`), b.notes ? `nota: ${b.notes}` : ''].filter(Boolean).join(', '))); }
+  if (B.length) { L.push('', 'MEDIDAS CORPORALES:'); B.forEach(b => L.push(`- ${fmtDate(b.date)}: ` + [b.weight !== '' && b.weight != null ? `peso ${fmtW(conv(b.weight, b.wu, u))} ${u}` : '', b.fat !== '' && b.fat != null ? `grasa ${b.fat}%` : '', b.visc !== '' && b.visc != null ? `grasa visceral ${b.visc}` : '', b.muscle !== '' && b.muscle != null ? `músculo esquelético ${fmtW(conv(b.muscle, b.wu, u))} ${u}` : '', has(b.rmr) ? `metabolismo en reposo ${b.rmr} kcal` : '', imcOf(b) != null ? `IMC ${imcOf(b)}` : '', ...['waist', 'hip', 'chest', 'arm', 'thigh'].filter(k => b[k] !== '' && b[k] != null).map(k => `${BODYF[k]} ${b[k]} cm`), b.notes ? `nota: ${b.notes}` : ''].filter(Boolean).join(', '))); }
+  if (num(S.settings.height)) L.push(`Estatura: ${S.settings.height} cm`);
   L.push(`Fotos de progreso guardadas: ${PHOTOS.length}`);
   const sg = suggestions(); if (sg.length) { L.push('', 'SUGERENCIAS AUTOMÁTICAS DE LA APP:'); sg.forEach(s => L.push('- ' + s.t.replace(/<[^>]+>/g, ''))); }
   L.push('', 'Con base en esto, ¿qué ejercicios o cambios me recomiendas para mejorar? Mi objetivo: (escríbelo aquí)');
   return L.join('\n');
 }
 const BODYF = { waist: 'cintura', hip: 'cadera', chest: 'pecho', arm: 'brazo', thigh: 'muslo' };
+const has = x => x !== '' && x != null && !isNaN(x);
+// IMC = peso (kg) / estatura (m)². Necesita tu estatura en Ajustes.
+function imcOf(b) { const h = num(S.settings.height); if (!h || !has(b.weight)) return null; const kg = toKg(b.weight, b.wu); return Math.round(kg / Math.pow(h / 100, 2) * 10) / 10; }
 
 /* ===================== vistas ===================== */
 const ICONS = {
@@ -641,6 +688,7 @@ function render() {
   renderTabs();
   let h = '';
   if (UI.view === 'editRoutine') h = vEditRoutine(UI.param);
+  else if (UI.view === 'closed') h = vClosed();
   else if (UI.tab === 'today') h = vToday();
   else if (UI.tab === 'train') h = S.active ? vActive() : vRoutines();
   else if (UI.tab === 'hist') h = vHistory();
@@ -681,7 +729,7 @@ function vToday() {
   const mon = addDays(t, -wdOf(t)), week = [...Array(7)].map((_, k) => addDays(mon, k));
   const planned = week.filter(k => planFor(k)).length, doneW = week.filter(k => doneOn(k)).length;
   const fecha = new Date().toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' });
-  let h = `<div class="top"><div><div class="muted small" style="text-transform:capitalize">${fecha}</div><h1>Hoy</h1></div></div>`;
+  let h = `<div class="top"><div><div class="muted small" style="text-transform:capitalize">${fecha}</div><h1>Hoy</h1></div>${syncReady() && !S.active ? '<button class="btn sm" data-a="saveClose">Guardar y cerrar</button>' : ''}</div>`;
   if (missed) h += `<div class="warnbox"><b>Ayer tocaba ${esc(rname(yp))}</b> y no lo registraste.<div class="row gap wrap" style="margin-top:8px"><button class="btn sm primary" data-a="shift" data-k="${y}">Recorrer desde ayer</button><button class="btn sm" data-a="skipDay" data-k="${y}">Saltarlo</button></div></div>`;
   // tarjeta principal
   h += '<div class="card hero">';
@@ -700,7 +748,7 @@ function vToday() {
     <div class="row gap" style="margin-top:10px"><button class="btn primary grow" data-a="start" data-r="${tp}">Empezar</button><button class="btn" data-a="shift" data-k="${t}">Hoy no puedo</button></div>`;
   } else {
     const nx = nextPlanned(t);
-    h += `<div class="muted small">Hoy</div><h2>Descanso</h2>${nx ? `<p class="muted small">Sigue ${esc(rname(nx.p))} el ${wdName(nx.k)}.</p>` : ''}<button class="btn sm wide" data-a="tab" data-t="train">Entrenar de todos modos</button>`;
+    h += `<div class="muted small">Hoy</div><h2>Descanso</h2>${nx ? `<p class="muted small">Sigue ${esc(rname(nx.p))} el ${wdName(nx.k)}.</p>` : ''}${S.plan.over[t] === 'R' ? `<button class="btn sm wide" data-a="resetDay" data-k="${t}">Mejor sí entreno hoy</button>` : `<button class="btn sm wide" data-a="trainDay" data-k="${t}">Entrenar hoy de todos modos</button>`}`;
   }
   h += '</div>';
   // racha y semana
@@ -811,8 +859,8 @@ function vHistory() {
 
 function vProgress() {
   const sg = suggestions(); const u = S.settings.unit;
-  const BS = [['Peso', 'weight', true, false], ['% grasa', 'fat', false, false], ['Grasa visceral', 'visc', false, false], ['Masa muscular', 'muscle', true, true], ['Cintura (cm)', 'waist', false, false], ['Brazo (cm)', 'arm', false, true]].map(([l, f, useU, goodUp]) => ({ l: useU ? `${l} (${u})` : l, f, useU, goodUp, arr: bodySeries(f) }));
-  const val = (b, x) => x.useU ? conv(b[x.f], b.wu, u) : b[x.f];
+  const BS = [['Peso', 'weight', true, false], ['IMC', 'imc', false, false], ['% grasa', 'fat', false, false], ['Grasa visceral', 'visc', false, false], ['Músculo esquelético', 'muscle', true, true], ['Metabolismo (kcal)', 'rmr', false, true], ['Cintura (cm)', 'waist', false, false], ['Brazo (cm)', 'arm', false, true]].map(([l, f, useU, goodUp]) => ({ l: useU ? `${l} (${u})` : l, f, useU, goodUp, arr: bodySeries(f) }));
+  const val = (b, x) => x.f === 'imc' ? imcOf(b) : x.useU ? conv(b[x.f], b.wu, u) : b[x.f];
   const first = S.body.length ? Math.min(...S.body.map(b => b.date)) : 0;
   const stat = x => { if (!x.arr.length) return `<div class="stat"><b>–</b><span>${x.l}</span></div>`; const a = x.arr[0], z = x.arr[x.arr.length - 1]; let dl = ''; if (x.arr.length > 1) { const dd = val(z, x) - val(a, x); const good = x.goodUp ? dd >= 0 : dd <= 0; dl = `<br><span class="xs ${good ? 'ok' : 'acc'}">${sgn(dd)}</span>`; } return `<div class="stat"><b>${fmtW(val(z, x))}</b><span>${x.l}</span>${dl}</div>`; };
   const exs = Object.values(S.exercises).filter(ex => ex.type === 'w' && historyOf(ex.id).length);
@@ -823,12 +871,13 @@ function vProgress() {
   <p class="muted xs">Estas sugerencias salen de reglas dentro de la app y funcionan sin señal. Para un análisis más profundo, copia el resumen y pégalo en tu chat con Claude.</p>
 
   <div class="sec">Cuerpo</div>
-  <div class="card"><div class="stats six">${BS.map(stat).join('')}</div>
+  <div class="card"><div class="stats six">${BS.slice(0, 6).map(stat).join('')}</div>
+    ${!num(S.settings.height) && S.body.some(b => has(b.weight)) ? '<p class="muted xs" style="text-align:center;margin-top:8px">Pon tu estatura en Ajustes para ver tu IMC.</p>' : ''}
     ${first ? `<p class="muted xs" style="text-align:center;margin-top:8px">Último registro y cambio desde ${fmtDate(first)}</p>` : ''}
     ${BS.filter(x => x.arr.length >= 2).map(x => `<div class="muted xs" style="margin-top:10px">${x.l}</div>${chart(x.arr.map(b => ({ x: b.date, y: val(b, x) })))}`).join('')}
   </div>
   <button class="btn primary wide" data-a="bodyForm">+ Registrar medidas y fotos</button>
-  ${S.body.length ? `<div class="card">${[...S.body].sort((a, b) => b.date - a.date).map(b => `<div class="list-line" data-a="bodyForm" data-id="${b.id}" style="cursor:pointer"><span>${fmtDate(b.date)}</span><span class="muted small">${[b.weight !== '' && b.weight != null ? fmtW(conv(b.weight, b.wu, u)) + ' ' + u : '', b.fat !== '' && b.fat != null ? b.fat + '%' : '', (b.photos || []).length ? '📷 ' + b.photos.length : ''].filter(Boolean).join(' · ') || 'notas'}</span></div>`).join('')}</div>` : ''}
+  ${S.body.length ? `<div class="card">${[...S.body].sort((a, b) => b.date - a.date).map(b => `<div class="list-line" data-a="bodyForm" data-id="${b.id}" style="cursor:pointer"><span>${fmtDate(b.date)}</span><span class="muted small">${[b.weight !== '' && b.weight != null ? fmtW(conv(b.weight, b.wu, u)) + ' ' + u : '', b.fat !== '' && b.fat != null ? b.fat + '%' : '', imcOf(b) != null ? 'IMC ' + imcOf(b) : '', (b.photos || []).length ? '📷 ' + b.photos.length : ''].filter(Boolean).join(' · ') || 'notas'}</span></div>`).join('')}</div>` : ''}
 
   <div class="sec">Fotos</div>
   ${PHOTOS.length ? `<div class="photos">${PHOTOS.map(p => `<div class="ph" data-a="viewPhoto" data-id="${p.id}"><img src="${URLS[p.id]}" alt=""><div class="d">${fmtDate(p.date)}</div></div>`).join('')}</div>
@@ -851,35 +900,34 @@ function vSettings() {
   const st = S.settings;
   return `<div class="top"><h1>Ajustes</h1></div>
   <div class="card"><b>Unidad preferida</b><p class="muted small">Se usa para ejercicios nuevos, tu peso corporal y los totales. Cada ejercicio puede tener la suya: toca el botón kg/lb en el ejercicio.</p>
-    <div class="seg"><button class="${st.unit === 'kg' ? 'on' : ''}" data-a="setUnit" data-u="kg">kg</button><button class="${st.unit === 'lb' ? 'on' : ''}" data-a="setUnit" data-u="lb">lb</button></div>
-    <div class="row gap" style="margin-top:10px"><button class="btn sm grow" data-a="allUnits" data-u="kg">Todos los ejercicios a kg</button><button class="btn sm grow" data-a="allUnits" data-u="lb">Todos a lb</button></div></div>
+    <select data-in="unit"><option value="kg" ${st.unit === 'kg' ? 'selected' : ''}>Kilos (kg)</option><option value="lb" ${st.unit === 'lb' ? 'selected' : ''}>Libras (lb)</option></select>
+    <p class="muted xs" style="margin-top:6px">Al cambiarla, la app te pregunta si también quieres pasar todos tus ejercicios a esa unidad.</p>
+    <label class="field">Tu estatura (cm), para calcular el IMC<input data-in="height" inputmode="numeric" placeholder="por ejemplo 175" value="${esc(st.height ?? '')}"></label></div>
   <div class="card"><b>Descanso entre series</b><p class="muted small">El temporizador arranca solo al marcar una serie. Cada ejercicio puede tener su propio descanso.</p>
     <div class="row gap"><div class="stepper grow"><button data-a="rest" data-d="-15">−</button><input value="${mmss(st.rest)}" readonly><button data-a="rest" data-d="15">+</button></div></div>
     <label class="switch"><span>Sonido al terminar</span><input type="checkbox" data-in="sound" ${st.sound ? 'checked' : ''}></label>
     <label class="switch"><span>Mantener la pantalla encendida mientras entrenas</span><input type="checkbox" data-in="wake" ${st.wake ? 'checked' : ''}></label></div>
-  <div class="card"><b>Respaldo en Google Drive</b><p class="muted small">Con señal, tus datos suben solos a la carpeta "Gym app" de tu Drive. Sin señal todo se sigue guardando en el celular y sube después. Tus datos quedan en GYM App/Data, con una copia del día anterior y una por semana.</p>
-    <p id="syncStatus" class="small ${S.sync.conflict || S.sync.err ? 'acc' : 'muted'}">${esc(syncStatusText())}</p>
-    ${S.syncDraft ? '<p class="xs acc">Tienes cambios sin guardar en la URL o la clave. Toca el botón de abajo para guardarlos.</p>' : ''}
-    <label class="field">URL del script<input id="sy_url" value="${esc((S.syncDraft || S.sync).url)}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <div class="row gap"><button class="btn sm grow" data-a="pasteField" data-f="sy_url">Pegar</button><button class="btn sm grow" data-a="copyField" data-f="sy_url">Copiar URL</button></div>
-    <label class="field">Clave<input id="sy_key" value="${esc((S.syncDraft || S.sync).key)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <div class="row gap"><button class="btn sm grow" data-a="pasteField" data-f="sy_key">Pegar</button><button class="btn sm grow" data-a="copyField" data-f="sy_key">Copiar clave</button></div>
-    <button class="btn ${syncReady() ? '' : 'primary'} wide" data-a="syncSave">${syncReady() ? 'Guardar y probar de nuevo' : 'Conectar'}</button>
-    ${syncReady() ? `<label class="switch"><span>Respaldar solo cuando haya señal</span><input type="checkbox" data-in="syncAuto" ${S.sync.auto ? 'checked' : ''}></label>
-    <label class="switch"><span>Respaldar también las fotos (usa más datos)</span><input type="checkbox" data-in="syncPhotos" ${S.sync.photos ? 'checked' : ''}></label>
-    <div class="row gap"><button class="btn primary grow" data-a="syncNow">Respaldar ahora</button><button class="btn grow" data-a="syncRestore">Traer de Drive</button></div>
-    <button class="btn ghost wide" data-a="syncOff">Desconectar este celular</button>` : ''}
+  <div class="card"><b>Respaldo en Google Drive</b>
+  ${syncReady() ? `<p class="small" style="margin-top:6px">Conectado. Este celular y tu Drive se mantienen iguales: se sincroniza al abrir la app y unos segundos después de cada cambio, cuando hay señal.</p>
+    <p id="syncStatus" class="small ${S.sync.err ? 'acc' : S.sync.last ? 'ok' : 'muted'}">${esc(syncStatusText())}</p>
+    <div class="row gap wrap" style="margin-top:10px"><button class="btn primary" data-a="syncNow" ${syncing ? 'disabled' : ''}>Sincronizar ahora</button><button class="btn" data-a="saveClose" ${syncing ? 'disabled' : ''}>Guardar y cerrar</button><button class="btn danger" data-a="syncOff">Desconectar</button></div>
+    <div class="row between" style="margin-top:12px"><span class="small">Fotos: ${(() => { const n = PHOTOS.filter(p => !(S.sync.upPhotos || []).includes(p.id)).length; return n ? `${n} sin subir` : 'todas en Drive'; })()}</span><button class="btn sm" data-a="syncPhotos" ${syncing ? 'disabled' : ''}>Subir fotos ahora</button></div>
+    <p class="muted xs">Las fotos no se suben solas, para no gastar tus datos móviles. Tócalo cuando estés en wifi; también baja las que estén en Drive y no tengas aquí.</p>
+    <p class="muted xs">Si usas la app en dos dispositivos, la app junta los entrenos y medidas de ambos. Tus datos quedan en GYM App/Data de tu Drive, con una copia del día anterior y una por semana.</p>
+    <button class="linkbtn" data-a="copyGs">Copiar el código del script</button></div>`
+  : `<p class="muted small">Guarda tus datos en tu propio Google Drive y tenlos al día en tu celular. Los pasos están en el README.</p>
+    <p id="syncStatus" class="small ${S.sync.err ? 'acc' : 'muted'}">${S.sync.err ? esc(S.sync.err) : ''}</p>
     <button class="btn ghost wide" data-a="copyGs">Copiar el código del script</button>
-    <p class="muted xs">Para instalarlo o actualizarlo en script.google.com. Lo que escribes aquí se guarda aunque salgas de la app a copiar algo.</p></div>
-  <div class="card"><b>Respaldo en archivo</b><p class="muted small">Además puedes exportar un archivo con tus datos y guardarlo en Archivos o en tu nube.</p>
-    <label class="switch"><span>Incluir fotos (archivo más pesado)</span><input type="checkbox" id="withPhotos"></label>
-    <button class="btn wide" data-a="export">Exportar respaldo</button>
-    <button class="btn wide" data-a="import">Importar respaldo</button>
-    <p class="muted xs" id="usage"></p></div>
+    ${S.syncDraft ? '<p class="xs acc">Tienes cambios sin guardar en la URL o la clave. Toca Conectar.</p>' : ''}
+    <label class="field">URL del script<input id="sy_url" value="${esc((S.syncDraft || S.sync).url)}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    <label class="field">Clave<input id="sy_key" value="${esc((S.syncDraft || S.sync).key)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    <button class="btn primary wide" data-a="syncSave">Conectar</button>
+    <p class="muted xs">Lo que escribes en la URL y la clave se guarda aunque salgas de la app a copiar algo.</p></div>`}
   <div class="card"><b>Biblioteca de ejercicios</b><p class="muted small">${Object.keys(S.exercises).length} ejercicios. Tócalos para editar nombre, unidad, rango de reps o descanso.</p>
     ${Object.values(S.exercises).sort((a, b) => a.name.localeCompare(b.name)).map(ex => `<div class="list-line" data-a="editEx" data-x="${ex.id}" style="cursor:pointer"><span>${esc(ex.name)}</span><span class="muted xs">${MUS[ex.muscle]}${ex.type === 'w' ? ' · ' + ex.unit : ''}</span></div>`).join('')}</div>
   <button class="btn danger wide" data-a="reset">Restablecer la app</button>
-  <p class="muted xs" style="text-align:center">Gym v5 · funciona sin internet</p>`;
+  <p class="muted xs" style="text-align:center">Gym v8 · funciona sin internet</p>
+  <p class="muted xs" style="text-align:center" id="usage"></p>`;
 }
 
 /* ===================== modal / toast ===================== */
@@ -911,7 +959,10 @@ setInterval(tick, 250);
 let wakeLock = null;
 async function requestWake() { if (!S.settings.wake || !S.active || !('wakeLock' in navigator)) return; try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { } }
 function releaseWake() { try { wakeLock && wakeLock.release(); } catch (e) { } wakeLock = null; }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { requestWake(); tick(); if (typeof syncNow === 'function') syncNow({ auto: true }); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { requestWake(); tick(); if (typeof syncNow === 'function' && Date.now() - lastTry > 60e3) syncNow({ auto: true }); }
+  else if (typeof syncNow === 'function' && syncReady() && dirty()) syncNow({ auto: true });
+});
 
 /* ===================== sesión ===================== */
 function newEntry(exId, n) {
@@ -976,12 +1027,14 @@ function saveEx(id) {
 let pendingPhotos = [];
 function bodyForm(id) {
   pendingPhotos = [];
-  const b = id ? S.body.find(x => x.id === id) : { date: Date.now(), weight: '', wu: S.settings.unit, fat: '', waist: '', hip: '', chest: '', arm: '', thigh: '', notes: '', photos: [] };
+  const b = id ? S.body.find(x => x.id === id) : { date: Date.now(), weight: '', wu: S.settings.unit, fat: '', visc: '', muscle: '', rmr: '', waist: '', hip: '', chest: '', arm: '', thigh: '', notes: '', photos: [] };
   const v = x => x === '' || x == null ? '' : fmtW(x);
   modal(`<h2>${id ? 'Editar registro' : 'Registrar medidas'}</h2>
   <label class="field">Fecha<input type="date" id="b_date" value="${isoDay(b.date)}"></label>
   <div class="grid2"><label class="field">Peso<input id="b_w" inputmode="decimal" value="${v(b.weight)}"></label><label class="field">Unidad<select id="b_wu"><option ${b.wu === 'kg' ? 'selected' : ''}>kg</option><option ${b.wu === 'lb' ? 'selected' : ''}>lb</option></select></label></div>
-  <div class="grid3"><label class="field">% de grasa<input id="b_fat" inputmode="decimal" value="${v(b.fat)}"></label><label class="field">Grasa visceral<input id="b_visc" inputmode="decimal" placeholder="nivel" value="${v(b.visc)}"></label><label class="field">Masa muscular<input id="b_muscle" inputmode="decimal" placeholder="misma unidad" value="${v(b.muscle)}"></label></div>
+  <p class="muted xs" id="b_imc">${num(S.settings.height) ? 'IMC: ' + (imcOf(b) ?? '–') + ` (con tu estatura de ${S.settings.height} cm)` : 'Pon tu estatura en Ajustes y la app calcula tu IMC.'}</p>
+  <div class="grid2"><label class="field">% de grasa<input id="b_fat" inputmode="decimal" value="${v(b.fat)}"></label><label class="field">Grasa visceral<input id="b_visc" inputmode="decimal" placeholder="nivel" value="${v(b.visc)}"></label></div>
+  <div class="grid2"><label class="field">Músculo esquelético<input id="b_muscle" inputmode="decimal" placeholder="misma unidad del peso" value="${v(b.muscle)}"></label><label class="field">Metabolismo en reposo<input id="b_rmr" inputmode="numeric" placeholder="kcal" value="${v(b.rmr)}"></label></div>
   <div class="grid3">${Object.entries(BODYF).map(([k, l]) => `<label class="field">${l[0].toUpperCase() + l.slice(1)} (cm)<input id="b_${k}" inputmode="decimal" value="${v(b[k])}"></label>`).join('')}</div>
   <label class="field">Notas<input id="b_notes" value="${esc(b.notes)}"></label>
   <div class="sec">Fotos</div>
@@ -999,7 +1052,7 @@ async function saveBody(id) {
   const dateStr = $('#b_date').value; const date = dateStr ? new Date(dateStr + 'T12:00').getTime() : Date.now();
   let b = id ? S.body.find(x => x.id === id) : null;
   if (!b) { b = { id: uid(), photos: [] }; S.body.push(b); }
-  Object.assign(b, { date, weight: g('w'), wu: $('#b_wu').value, fat: g('fat'), visc: g('visc'), muscle: g('muscle'), notes: $('#b_notes').value.trim() }); Object.keys(BODYF).forEach(k => b[k] = g(k));
+  Object.assign(b, { date, weight: g('w'), wu: $('#b_wu').value, fat: g('fat'), visc: g('visc'), muscle: g('muscle'), rmr: g('rmr'), notes: $('#b_notes').value.trim() }); Object.keys(BODYF).forEach(k => b[k] = g(k));
   try { for (const p of pendingPhotos) { await idb.put({ id: p.id, blob: p.blob, date, entryId: b.id }); b.photos.push(p.id); } } catch (e) { toast('No se pudieron guardar las fotos'); }
   // si cambió la fecha, actualiza la de sus fotos
   try { for (const pid of b.photos) { const p = PHOTOS.find(x => x.id === pid); if (p && p.date !== date) await idb.put({ ...p, date }); } } catch (e) { }
@@ -1017,23 +1070,7 @@ function comparePhotos() {
   $('#c1').onchange = upd; $('#c2').onchange = upd; upd();
 }
 
-/* ===================== respaldo ===================== */
-async function exportBackup() {
-  const withPhotos = $('#withPhotos')?.checked; const data = { app: 'gym', version: 1, exportedAt: new Date().toISOString(), state: { ...S, active: null, sync: undefined, syncDraft: undefined } };
-  if (withPhotos) { const ps = await idb.all(); data.photos = await Promise.all(ps.map(async p => ({ id: p.id, date: p.date, entryId: p.entryId, data: await blobToDataURL(p.blob) }))); }
-  const name = `gym-respaldo-${isoDay(Date.now())}.json`; const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
-  try { const file = new File([blob], name, { type: 'application/json' }); if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); return; } } catch (e) { if (e.name === 'AbortError') return; }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
-}
-async function importBackup(file) {
-  try {
-    const data = JSON.parse(await file.text()); if (data.app !== 'gym' || !data.state || !data.state.v) throw new Error('formato');
-    if (!confirm('Esto reemplaza todos tus datos actuales por los del respaldo. ¿Continuar?')) return;
-    const keep = S.sync, kd = S.syncDraft; S = migrate(data.state); S.sync = keep; S.syncDraft = kd; S.active = null; save(true);
-    if (data.photos) { await idb.clear(); for (const p of data.photos) { const blob = await (await fetch(p.data)).blob(); await idb.put({ id: p.id, date: p.date, entryId: p.entryId, blob }); } }
-    await loadPhotos(); go('train'); toast('Respaldo importado');
-  } catch (e) { toast('Ese archivo no es un respaldo válido'); }
-}
+/* ===================== espacio ===================== */
 async function showUsage() { const el = $('#usage'); if (!el || !navigator.storage?.estimate) return; const e = await navigator.storage.estimate(); el.textContent = `Espacio usado: ${(e.usage / 1048576).toFixed(1)} MB · ${PHOTOS.length} fotos`; }
 
 /* ===================== respaldo en Google Drive ===================== */
@@ -1059,62 +1096,90 @@ function errMsg(e) {
 }
 const syncReady = () => !!(S.sync.url && S.sync.key);
 const dirty = () => S.savedAt > S.sync.pushed || S.sync.delPhotos.length > 0;
-function scheduleSync() { if (!syncReady() || !S.sync.auto || S.active) return; clearTimeout(syncT); syncT = setTimeout(() => syncNow({ auto: true }), 8000); }
-function payload() { const st = JSON.parse(JSON.stringify(S)); delete st.sync; delete st.syncDraft; st.active = null; return { version: 1, app: 'gym', savedAt: S.savedAt, state: st }; }
+let lastTry = 0;
+function scheduleSync(ms = 8000) { if (!syncReady() || S.active) return; clearTimeout(syncT); syncT = setTimeout(() => syncNow({ auto: true }), ms); }
+function payload() { const st = JSON.parse(JSON.stringify(S)); delete st.sync; delete st.syncDraft; delete st.seed; st.active = null; return { version: 1, app: 'gym', savedAt: S.savedAt, state: st }; }
 function syncStatusText() {
   const c = S.sync; if (!syncReady()) return 'Sin conectar';
-  if (syncing) return 'Respaldando…';
-  if (c.conflict) return `Drive tiene otra versión (${fmtDT(c.remoteAt)}). Elige cuál conservar con "Respaldar ahora".`;
-  if (c.err) return 'Último intento falló: ' + c.err + (dirty() ? '. Tus cambios siguen guardados en el celular.' : '');
-  return (c.last ? 'Último respaldo: ' + fmtDT(c.last) : 'Sin respaldar todavía') + (dirty() ? ' · hay cambios por subir' : '');
+  if (syncing) return 'Sincronizando con tu Drive…';
+  if (c.err) return c.err + (dirty() ? '. Tus cambios siguen guardados en el celular.' : '');
+  if (!navigator.onLine && dirty()) return 'Sin señal. Tus cambios se guardan aquí y se suben a Drive cuando haya conexión.';
+  return c.last ? `Al día con tu Drive (${fmtDT(c.last)}).` : 'Todavía no se sincroniza.';
 }
-function updSyncUI() { const el = $('#syncStatus'); if (el) { el.textContent = syncStatusText(); el.className = 'small ' + (S.sync.conflict || S.sync.err ? 'acc' : 'muted'); } }
-async function syncNow({ auto = false, force = false } = {}) {
-  const c = S.sync; if (!syncReady() || syncing) return;
-  if (!navigator.onLine) { if (!auto) toast('Sin señal: se respalda solo cuando vuelvas a tener'); return; }
-  if (auto && (c.conflict || S.active)) return;
-  if (auto && !dirty()) return;
-  syncing = true; updSyncUI();
+function updSyncUI() { const el = $('#syncStatus'); if (el) { el.textContent = syncStatusText(); el.className = 'small ' + (S.sync.err ? 'acc' : S.sync.last && !syncing ? 'ok' : 'muted'); } document.querySelectorAll('[data-a="syncNow"],[data-a="saveClose"]').forEach(b => b.disabled = syncing); }
+// Junta los datos de este celular con los de Drive: entrenos y medidas de ambos lados; lo borrado en cualquiera se borra en los dos.
+// Para rutinas, plan y ajustes gana la versión más reciente.
+function mergeStates(L, R, lAt, rAt) {
+  const out = JSON.parse(JSON.stringify(lAt >= rAt ? L : R)), del = { ...(R.del || {}), ...(L.del || {}) };
+  const union = (a = [], b = []) => { const m = {}; a.forEach(x => m[x.id] = x); b.forEach(x => m[x.id] = x); return Object.values(m).filter(x => !del[x.id]); };
+  out.sessions = union(R.sessions, L.sessions); out.body = union(R.body, L.body);
+  out.exercises = { ...(R.exercises || {}), ...(L.exercises || {}) }; out.del = del;
+  delete out.sync; delete out.syncDraft; delete out.seed; return out;
+}
+function applyState(st, at) {
+  const keep = S.sync, kd = S.syncDraft, act = S.active;
+  S = migrate(JSON.parse(JSON.stringify(st))); S.sync = keep; S.syncDraft = kd; S.active = act; S.savedAt = at; delete S.seed;
+}
+async function syncNow({ auto = false } = {}) {
+  const c = S.sync; if (!syncReady() || syncing) return false;
+  if (auto && S.active) return false;
+  if (!navigator.onLine) { if (!auto) toast('Sin señal: se sincroniza solo cuando vuelvas a tener'); updSyncUI(); return false; }
+  syncing = true; lastTry = Date.now(); clearTimeout(syncT); updSyncUI();
+  let changedHere = false;
   try {
-    if (force || S.savedAt > c.pushed) {
-      const p = payload(); const r = await api({ action: 'put', data: p, base: c.base, force });
-      if (r.conflict) { c.conflict = true; c.remoteAt = r.remoteSavedAt; saveMeta(); if (auto) toast('Drive tiene otra versión. Revisa Ajustes'); else conflictModal(); return; }
+    for (let tries = 0; tries < 3; tries++) {
+      const g = await api({ action: 'get' }); if (!g.ok) throw new Error(g.error || 'error');
+      const remote = g.data && g.data.state ? g.data : null, rAt = remote ? remote.savedAt || 0 : 0;
+      const localDirty = S.savedAt > c.pushed, remoteChanged = !!remote && rAt !== c.base;
+      if (remote && remoteChanged && (S.seed || !localDirty)) {          // solo Drive cambió (o este celular está recién instalado): traer
+        applyState(remote.state, rAt); c.base = rAt; c.pushed = rAt; changedHere = true; break;
+      }
+      if (remote && !remoteChanged && !localDirty) break;                  // nada que hacer
+      if (remote && remoteChanged) {                                      // los dos cambiaron: juntar
+        applyState(mergeStates(S, remote.state, S.savedAt, rAt), Math.max(Date.now(), rAt + 1)); changedHere = true;
+      }
+      const p = payload(); const r = await api({ action: 'put', data: p, base: remote ? rAt : c.base });
+      if (r.conflict) continue;                                           // alguien guardó al mismo tiempo: vuelve a leer y junta
       if (!r.ok) throw new Error(r.error || 'error');
-      c.base = r.savedAt; c.pushed = p.savedAt; c.conflict = false;
+      c.base = r.savedAt; c.pushed = p.savedAt; break;
     }
-    if (c.photos || c.delPhotos.length) await syncPhotos();
-    c.last = Date.now(); c.err = ''; saveMeta(); if (!auto) toast('Respaldo en Drive listo');
-  } catch (e) { c.err = errMsg(e); saveMeta(); if (!auto) toast('No se pudo respaldar'); }
+    if (c.delPhotos.length) await syncPhotos({ transfer: false });
+    c.last = Date.now(); c.err = ''; saveMeta();
+    if (changedHere && !$('#modal').querySelector('input')) render();
+    if (!auto) toast('Al día con tu Drive');
+    return true;
+  } catch (e) { c.err = errMsg(e); saveMeta(); if (!auto) toast(c.err); return false; }
   finally { syncing = false; updSyncUI(); }
 }
-async function syncPhotos() {
+async function saveClose() {
+  if (!syncReady()) { toast('Primero conecta tu Drive en Ajustes'); go('set'); return; }
+  if (await syncNow()) { UI.view = 'closed'; render(); window.scrollTo(0, 0); }
+}
+function vClosed() {
+  return `<div class="card hero" style="margin-top:40px;text-align:center"><div style="font-size:44px">✅</div><h2>Guardado en tu Drive</h2>
+  <p class="muted small">${S.sync.last ? fmtDT(S.sync.last) + '. ' : ''}Ya puedes cerrar la app.</p>
+  <button class="btn wide" data-a="tab" data-t="today">Volver</button></div>`;
+}
+// Las fotos solo se suben o bajan cuando tocas "Subir fotos ahora"; borrar una foto sí se avisa solo (no gasta datos).
+async function syncPhotos({ transfer = true } = {}) {
   const c = S.sync;
-  for (const id of [...c.delPhotos]) { const r = await api({ action: 'photo_del', id }); if (!r.ok) throw new Error(r.error || 'foto'); c.delPhotos = c.delPhotos.filter(x => x !== id); saveMeta(); }
-  if (!c.photos) return;
+  for (const id of [...c.delPhotos]) { const r = await api({ action: 'photo_del', id }); if (!r.ok) throw new Error(r.error || 'foto'); c.delPhotos = c.delPhotos.filter(x => x !== id); c.upPhotos = (c.upPhotos || []).filter(x => x !== id); saveMeta(); }
+  if (!transfer) return;
   const list = await api({ action: 'photo_list' }); if (!list.ok) throw new Error(list.error || 'foto');
   const remote = new Set(list.photos.map(p => p.id)), local = await idb.all(), localIds = new Set(local.map(p => p.id));
   for (const p of local) { if (remote.has(p.id)) continue; const r = await api({ action: 'photo_put', id: p.id, date: p.date, entryId: p.entryId, data: await blobToDataURL(p.blob) }, 120000); if (!r.ok) throw new Error(r.error || 'foto'); }
+  c.upPhotos = [...new Set([...list.photos.map(p => p.id), ...local.map(p => p.id)])]; saveMeta();
   let got = 0;
   for (const m of list.photos) { if (localIds.has(m.id)) continue; const g = await api({ action: 'photo_get', id: m.id }, 120000); if (g.ok && g.data) { await idb.put({ id: m.id, date: m.date, entryId: m.entryId, blob: await (await fetch(g.data)).blob() }); got++; } }
-  if (got) { await loadPhotos(); if (UI.tab === 'prog') render(); }
+  if (got) await loadPhotos();
+  return got;
 }
-function conflictModal() {
-  modal(`<h2>Drive tiene otra versión</h2><p class="small">El respaldo en Drive es del ${fmtDT(S.sync.remoteAt)} y no coincide con lo que hay en este celular. ¿Cuál quieres conservar?</p>
-  <button class="btn primary wide" data-a="syncRestore">Traer los datos de Drive a este celular</button>
-  <button class="btn wide" data-a="syncForce">Reemplazar Drive con los datos de este celular</button>
-  <p class="muted xs">Drive guarda además una copia del día anterior, por si acaso.</p>`);
-}
-async function restoreFromDrive(ask = true) {
-  if (!navigator.onLine) { toast('Necesitas señal para traer tu respaldo'); return; }
-  try {
-    const r = await api({ action: 'get' }); if (!r.ok) throw new Error(r.error || 'error');
-    if (!r.data || !r.data.state) { toast('Todavía no hay respaldo en Drive'); return; }
-    if (ask && !confirm(`Esto reemplaza los datos de este celular por el respaldo de Drive del ${fmtDT(r.data.savedAt)}. ¿Continuar?`)) return;
-    const keep = S.sync; S = migrate(r.data.state); S.sync = keep; S.syncDraft = null; S.active = null; S.savedAt = r.data.savedAt;
-    Object.assign(keep, { base: r.data.savedAt, pushed: r.data.savedAt, conflict: false, err: '', last: Date.now() }); saveMeta();
-    closeModal(); go('train'); toast('Datos traídos desde Drive');
-    if (keep.photos) { syncing = true; try { await syncPhotos(); } catch (e) { keep.err = errMsg(e); saveMeta(); } finally { syncing = false; } }
-  } catch (e) { S.sync.err = errMsg(e); saveMeta(); updSyncUI(); toast(S.sync.err); }
+async function photosNow() {
+  if (!syncReady() || syncing) return; if (!navigator.onLine) { toast('Necesitas señal (mejor wifi) para subir fotos'); return; }
+  syncing = true; updSyncUI(); toast('Subiendo fotos…');
+  try { const got = await syncPhotos(); S.sync.err = ''; saveMeta(); toast(got ? `Fotos al día; bajé ${got} de Drive` : 'Fotos al día en tu Drive'); }
+  catch (e) { S.sync.err = errMsg(e); saveMeta(); toast(S.sync.err); }
+  finally { syncing = false; updSyncUI(); if (UI.tab === 'set' || UI.tab === 'prog') render(); }
 }
 function saveSyncDraft() {
   const u = $('#sy_url'), k = $('#sy_key'); if (!u || !k) return;
@@ -1136,16 +1201,10 @@ async function connectDrive() {
   if (!SYNC_RE.test(url)) { toast('La URL debe empezar con https://script.google.com/macros/s/ y terminar en /exec'); return; }
   if (!key) { toast('Pega la clave que te dio crearClave'); return; }
   const changed = url !== S.sync.url;
-  Object.assign(S.sync, { url, key, err: '' }); if (changed) Object.assign(S.sync, { base: 0, pushed: 0, last: 0, conflict: false }); S.syncDraft = null; saveMeta();
-  $('#syncStatus').textContent = 'Probando conexión…';
-  try {
-    const r = await api({ action: 'get' }); if (!r.ok) throw new Error(r.error || 'error');
-    const fresh = S.sessions.every(x => x.imported) && !S.body.length;
-    if (r.data && r.data.state && fresh) { if (confirm(`Conectado. Drive tiene un respaldo del ${fmtDT(r.data.savedAt)}. ¿Traerlo a este celular?`)) { await restoreFromDrive(false); return; } }
-    toast('Conectado a tu Drive'); render(); await syncNow();
-  } catch (e) { S.sync.err = errMsg(e); saveMeta(); updSyncUI(); toast('No se pudo conectar'); }
+  Object.assign(S.sync, { url, key, err: '' }); if (changed) Object.assign(S.sync, { base: 0, pushed: 0, last: 0 }); S.syncDraft = null; saveMeta();
+  render(); await syncNow(); render();
 }
-window.addEventListener('online', () => syncNow({ auto: true }));
+window.addEventListener('online', () => scheduleSync(1500));
 
 /* ===================== eventos ===================== */
 document.addEventListener('click', async ev => {
@@ -1157,17 +1216,21 @@ document.addEventListener('click', async ev => {
     case 'closeModal': closeModal(); break;
     case 'start': closeModal(); startSession(d.r); break;
     case 'editRoutine': go('train', 'editRoutine', d.r); break;
-    case 'newRoutine': { const rt = { id: uid(), name: 'Nueva rutina', items: [] }; S.routines.push(rt); save(); go('train', 'editRoutine', rt.id); break; }
+    case 'newRoutine': { const rt = { id: uid(), name: 'Nueva rutina', items: [] }; S.routines.push(rt); save(); go('train', 'editRoutine', rt.id); toast('Agrégala a tu semana en "Editar semana base"'); break; }
     case 'back': go('train'); break;
-    case 'shift': { const r = shiftFrom(d.k); closeModal(); render(); if (r) toast(r.dropped ? `${shortName(rname(r.moved))} se recorrió; ${shortName(rname(r.dropped))} quedó fuera de la semana` : `${shortName(rname(r.moved))} pasa al ${new Date(addDays(d.k, 1) + 'T12:00').toLocaleDateString('es', { weekday: 'long' })}`); break; }
+    case 'shift': { const r = shiftFrom(d.k); closeModal(); render(); if (r) toast(r.to ? `${shortName(rname(r.moved))} pasa al ${wdName(r.to)}${r.dropped ? '; ' + shortName(rname(r.dropped)) + ' no cabe esta semana' : ''}` : `${shortName(rname(r.moved))} no cabe esta semana`); break; }
+    case 'trainDay': trainOn(d.k); closeModal(); render(); { const p = planFor(d.k); if (p) toast(`${shortName(rname(p))} pasa al ${wdName(d.k)}`); } break;
+    case 'wkDay': wkDraft.train[+d.i] = d.v === '1'; weekModal(); break;
+    case 'wkMove': { const k = +d.k, n = k + +d.d; if (n >= 0 && n < wkDraft.seq.length) [wkDraft.seq[k], wkDraft.seq[n]] = [wkDraft.seq[n], wkDraft.seq[k]]; weekModal(); break; }
+    case 'wkDel': wkDraft.seq.splice(+d.k, 1); weekModal(); break;
+    case 'wkAdd': wkDraft.seq.push(d.r); weekModal(); break;
     case 'skipDay': S.plan.skip[d.k] = true; save(); render(); break;
     case 'dayMenu': dayMenu(d.k); break;
-    case 'setDay': S.plan.over[d.k] = $('#dsel').value || null; save(); closeModal(); render(); break;
-    case 'resetDay': delete S.plan.over[d.k]; save(); closeModal(); render(); break;
+    case 'resetDay': unsetDay(d.k); save(); closeModal(); render(); break;
     case 'editWeek': editWeek(); break;
-    case 'saveWeek': S.plan.base = [0, 1, 2, 3, 4, 5, 6].map(i => $('#wk' + i).value || null); save(); closeModal(); render(); toast('Semana guardada'); break;
-    case 'clearOver': if (confirm('¿Quitar todos los cambios de días y recorridos? Vuelve a quedar tu semana base.')) { S.plan.over = {}; S.plan.skip = {}; save(); closeModal(); render(); } break;
-    case 'delRoutine': { const rt = S.routines.find(r => r.id === UI.param); if (rt && confirm(`¿Eliminar la rutina "${rt.name}"? Tu historial se conserva.`)) { S.routines = S.routines.filter(r => r !== rt); S.plan.base = S.plan.base.map(x => x === rt.id ? null : x); Object.keys(S.plan.over).forEach(k => { if (S.plan.over[k] === rt.id) delete S.plan.over[k]; }); save(); go('train'); } break; }
+    case 'saveWeek': { let pos = 0; S.plan.seq = wkDraft.seq.slice(); S.plan.base = wkDraft.train.map(t => t ? (S.plan.seq[pos++] || 'T') : null); save(); closeModal(); render(); toast('Semana guardada'); break; }
+    case 'clearOver': if (confirm('¿Quitar los cambios de días de hoy en adelante? Vuelve a quedar tu semana base.')) { const t = todayKey(); Object.keys(S.plan.over).forEach(k => { if (k >= t) delete S.plan.over[k]; }); Object.keys(S.plan.pair).forEach(k => { if (k >= t || S.plan.pair[k] >= t) delete S.plan.pair[k]; }); save(); closeModal(); render(); } break;
+    case 'delRoutine': { const rt = S.routines.find(r => r.id === UI.param); if (rt && confirm(`¿Eliminar la rutina "${rt.name}"? Tu historial se conserva.`)) { S.routines = S.routines.filter(r => r !== rt); S.plan.base = S.plan.base.map(x => x === rt.id ? 'T' : x); S.plan.seq = (S.plan.seq || []).filter(x => x !== rt.id); save(); go('train'); } break; }
     case 'itDel': case 'itSets': case 'itMove': {
       const rt = S.routines.find(r => r.id === UI.param), k = +d.k;
       if (a === 'itDel') rt.items.splice(k, 1);
@@ -1225,7 +1288,7 @@ document.addEventListener('click', async ev => {
       ${s.entries.map(e => { const ex = S.exercises[e.ex]; return ex ? `<div class="list-line"><span class="grow">${esc(ex.name)}</span><span class="small muted" style="text-align:right">${fmtEntry(e, ex)}${(e.sets || []).some(x => x.pr) ? ' <span class="acc">PR</span>' : ''}</span></div>` : ''; }).join('')}
       <button class="btn danger wide" data-a="delSess" data-id="${s.id}">Eliminar entrenamiento</button>`); break;
     }
-    case 'delSess': if (confirm('¿Eliminar este entrenamiento del historial?')) { S.sessions = S.sessions.filter(x => x.id !== d.id); save(); closeModal(); render(); } break;
+    case 'delSess': if (confirm('¿Eliminar este entrenamiento del historial?')) { S.sessions = S.sessions.filter(x => x.id !== d.id); S.del[d.id] = Date.now(); save(); closeModal(); render(); } break;
     case 'exHist': {
       const ex = S.exercises[d.x], h = historyOf(ex.id);
       modal(`<h2>${esc(ex.name)}</h2>${ex.type === 'w' ? `<div class="muted xs">1RM estimado (${ex.unit})</div>${chart(h.map((x, k) => ({ x: k, y: conv(bestE1(x.e), 'kg', ex.unit) })))}` : ''}
@@ -1235,7 +1298,7 @@ document.addEventListener('click', async ev => {
     case 'copySummary': { const t = buildSummary(); try { await navigator.clipboard.writeText(t); toast('Resumen copiado. Pégalo en tu chat con Claude.'); } catch (e) { modal(`<h2>Resumen</h2><p class="muted small">Mantén presionado para seleccionar y copiar.</p><textarea readonly>${esc(t)}</textarea>`); } break; }
     case 'bodyForm': bodyForm(d.id); break;
     case 'saveBody': saveBody(d.id); break;
-    case 'delBody': { const b = S.body.find(x => x.id === d.id); if (b && confirm('¿Eliminar este registro y sus fotos?')) { for (const pid of b.photos || []) { await idb.del(pid).catch(() => { }); S.sync.delPhotos.push(pid); } S.body = S.body.filter(x => x !== b); save(true); await loadPhotos(); closeModal(); render(); } break; }
+    case 'delBody': { const b = S.body.find(x => x.id === d.id); if (b && confirm('¿Eliminar este registro y sus fotos?')) { for (const pid of b.photos || []) { await idb.del(pid).catch(() => { }); S.sync.delPhotos.push(pid); } S.body = S.body.filter(x => x !== b); S.del[b.id] = Date.now(); save(true); await loadPhotos(); closeModal(); render(); } break; }
     case 'delPhoto': delPhoto(d.id, d.b); break;
     case 'delPending': pendingPhotos = pendingPhotos.filter(p => p.id !== d.id); document.getElementById('ph_' + d.id)?.remove(); break;
     case 'viewPhoto': { const p = PHOTOS.find(x => x.id === d.id); modal(`<h2>${fmtDate(p.date)}</h2><img src="${URLS[p.id]}" style="width:100%;border-radius:12px" alt="">`); break; }
@@ -1244,16 +1307,14 @@ document.addEventListener('click', async ev => {
     case 'setUnit': S.settings.unit = d.u; save(); render(); break;
     case 'allUnits': if (confirm(`¿Poner todos los ejercicios en ${d.u}? Tu historial se convierte solo al mostrarlo.`)) { Object.values(S.exercises).forEach(ex => { if (ex.type === 'w') ex.unit = d.u; }); S.settings.unit = d.u; save(); render(); toast(`Todo en ${d.u}`); } break;
     case 'rest': S.settings.rest = Math.max(15, Math.min(600, S.settings.rest + +d.d)); save(); render(); break;
-    case 'export': exportBackup(); break;
     case 'syncSave': connectDrive(); break;
     case 'syncNow': syncNow(); break;
-    case 'syncRestore': restoreFromDrive(); break;
-    case 'syncForce': closeModal(); S.sync.conflict = false; saveMeta(); syncNow({ force: true }); break;
+    case 'saveClose': saveClose(); break;
+    case 'syncPhotos': photosNow(); break;
     case 'syncOff': if (confirm('¿Desconectar el respaldo en Drive? Tus datos siguen en el celular y en Drive.')) { Object.assign(S.sync, { url: '', key: '', base: 0, pushed: 0, last: 0, err: '', conflict: false }); S.syncDraft = null; saveMeta(); render(); } break;
     case 'copyField': copyText(($('#' + d.f)?.value || '').trim(), d.f === 'sy_url' ? 'URL' : 'Clave'); break;
     case 'pasteField': pasteInto(d.f); break;
     case 'copyGs': copyText(document.getElementById('gs-code').textContent.trim() + '\n', 'Código del script', 'Código del script copiado. Pégalo en script.google.com'); break;
-    case 'import': $('#importFile').click(); break;
     case 'reset': if (confirm('Esto borra tu historial, medidas y fotos, y vuelve a cargar tus rutinas iniciales. ¿Seguro?') && confirm('Última confirmación: ¿borrar todo?')) { await idb.clear().catch(() => { }); localStorage.removeItem(LS); S = seed(); save(true); await loadPhotos(); go('train'); toast('App restablecida'); } break;
   }
 });
@@ -1261,10 +1322,11 @@ document.addEventListener('input', ev => {
   const el = ev.target;
   if (el.id === 'pq') { renderPick(el.value); return; }
   if (el.id === 'sy_url' || el.id === 'sy_key') { saveSyncDraft(); return; }
+  if ((el.id === 'b_w' || el.id === 'b_wu') && $('#b_imc') && num(S.settings.height)) { const i = imcOf({ weight: num($('#b_w').value), wu: $('#b_wu').value }); $('#b_imc').textContent = `IMC: ${i ?? '–'} (con tu estatura de ${S.settings.height} cm)`; return; }
   const d = el.dataset; if (!d.in) return;
+  if (d.in === 'unit') { const u = el.value; if (u === S.settings.unit) return; S.settings.unit = u; if (confirm(`¿Pasar también todos tus ejercicios a ${u}? Tu historial se convierte solo al mostrarlo.`)) Object.values(S.exercises).forEach(ex => { if (ex.type === 'w') ex.unit = u; }); save(); render(); toast(`Unidad: ${u}`); return; }
   if (d.in === 'rtname') { const rt = S.routines.find(r => r.id === UI.param); if (rt) rt.name = el.value; save(); return; }
-  if (d.in === 'syncAuto') { S.sync.auto = el.checked; saveMeta(); if (el.checked) syncNow({ auto: true }); return; }
-  if (d.in === 'syncPhotos') { S.sync.photos = el.checked; saveMeta(); if (el.checked) { if (confirm('¿Subir ahora tus fotos a Drive? Usa datos; mejor con wifi.')) syncNow(); } return; }
+  if (d.in === 'height') { S.settings.height = num(el.value); save(); return; }
   if (d.in === 'sound' || d.in === 'wake') { S.settings[d.in] = el.checked; save(); if (d.in === 'wake') el.checked ? requestWake() : releaseWake(); return; }
   if (!S.active) return; const en = S.active.entries[+d.e];
   if (d.in === 'km' || d.in === 'min') { en[d.in] = num(el.value); save(); return; }
@@ -1272,7 +1334,6 @@ document.addEventListener('input', ev => {
 });
 document.addEventListener('change', ev => {
   if (ev.target.id === 'b_files') { onFiles([...ev.target.files]); ev.target.value = ''; }
-  if (ev.target.id === 'importFile' && ev.target.files[0]) { importBackup(ev.target.files[0]); ev.target.value = ''; }
 });
 document.addEventListener('focusin', ev => { if (ev.target.matches('.stepper input:not([readonly])')) setTimeout(() => ev.target.select(), 0); });
 
@@ -1280,7 +1341,7 @@ document.addEventListener('focusin', ev => { if (ev.target.matches('.stepper inp
 loadPhotos().then(render);
 render();
 if (S.active) requestWake();
-setTimeout(() => syncNow({ auto: true }), 3000);
+setTimeout(() => syncNow({ auto: true }), 1500);
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { }));
 </script>
 </body>
