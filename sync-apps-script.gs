@@ -4,7 +4,9 @@
  *  - gym-datos.json: tus datos al día.
  *  - gym-datos-dia-anterior.json: la versión del día anterior, por si acaso.
  *  - gym-AAAA-semanaNN.json: una copia por semana (se conservan las últimas 12).
- *  - fotos/: tus fotos de progreso, si activas su respaldo en la app.
+ *  - Photos/: tus fotos de progreso, cuando tocas "Subir fotos ahora" en la app. Van en una carpeta
+ *    por semana de carga (por ejemplo Photos/2026-semana52), que solo se crea si esa semana subes alguna.
+ *    Cada archivo se llama fecha_vista_id.jpg, por ejemplo 2026-12-22_frente_ab12cd34.jpg.
  * Solo responde si la app le manda tu clave secreta (se crea con la función crearClave).
  *
  * Instalación:
@@ -25,6 +27,8 @@ const DATA_FOLDER = 'Data';
 const FILE_NAME = 'gym-datos.json';
 const BACKUP_NAME = 'gym-datos-dia-anterior.json';
 const WEEKLY_KEEP = 12; // copias semanales que se conservan
+const PHOTOS_FOLDER = 'Photos'; // dentro de GYM App/Data
+const VIEWS = { front: 'frente', right: 'lado-derecho', left: 'lado-izquierdo', back: 'espalda' };
 
 function crearClave() {
   const props = PropertiesService.getScriptProperties();
@@ -79,40 +83,40 @@ function doPost(e) {
       }
     }
     case 'photo_list': {
-      const out = [];
-      const it = photosFolder_().getFiles();
-      while (it.hasNext()) {
-        const f = it.next();
-        if (f.isTrashed()) continue;
+      const out = [], seen = {};
+      allPhotoFiles_().forEach(f => {
+        const id = photoId_(f);
+        if (!id || seen[id]) return;
+        seen[id] = true;
         let meta = {};
         try { meta = JSON.parse(f.getDescription() || '{}'); } catch (err) {}
-        out.push({ id: f.getName().replace(/\.jpg$/, ''), date: meta.date || 0, entryId: meta.entryId || null });
-      }
+        out.push({ id: id, date: meta.date || 0, entryId: meta.entryId || null, view: meta.view || null });
+      });
       return reply_({ ok: true, photos: out });
     }
     case 'photo_put': {
       if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
       const m = /^data:(image\/[a-z]+);base64,(.+)$/.exec(req.data || '');
       if (!m) return reply_({ ok: false, error: 'bad_request' });
-      trashByName_(req.id + '.jpg');
-      const blob = Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], req.id + '.jpg');
-      photosFolder_().createFile(blob).setDescription(JSON.stringify({ date: req.date || 0, entryId: req.entryId || null }));
+      trashPhoto_(req.id);
+      const tz = Session.getScriptTimeZone();
+      const day = Utilities.formatDate(new Date(req.date || Date.now()), tz, 'yyyy-MM-dd');
+      const view = VIEWS[req.view] ? req.view : null;
+      const name = day + '_' + (view ? VIEWS[view] : 'foto') + '_' + req.id + '.jpg';
+      const blob = Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], name);
+      weekFolder_().createFile(blob).setDescription(JSON.stringify({ id: req.id, date: req.date || 0, entryId: req.entryId || null, view: view }));
       return reply_({ ok: true });
     }
     case 'photo_get': {
       if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
-      const it = photosFolder_().getFilesByName(req.id + '.jpg');
-      while (it.hasNext()) {
-        const f = it.next();
-        if (f.isTrashed()) continue;
-        const b = f.getBlob();
-        return reply_({ ok: true, data: 'data:' + (b.getContentType() || 'image/jpeg') + ';base64,' + Utilities.base64Encode(b.getBytes()) });
-      }
-      return reply_({ ok: false, error: 'not_found' });
+      const f = allPhotoFiles_().filter(x => photoId_(x) === req.id)[0];
+      if (!f) return reply_({ ok: false, error: 'not_found' });
+      const b = f.getBlob();
+      return reply_({ ok: true, data: 'data:' + (b.getContentType() || 'image/jpeg') + ';base64,' + Utilities.base64Encode(b.getBytes()) });
     }
     case 'photo_del': {
       if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
-      trashByName_(req.id + '.jpg');
+      trashPhoto_(req.id);
       return reply_({ ok: true });
     }
   }
@@ -155,9 +159,27 @@ function doGet() {
 
 function validId_(id) { return typeof id === 'string' && /^[a-z0-9]{4,40}$/i.test(id); }
 
-function trashByName_(name) {
-  const it = photosFolder_().getFilesByName(name);
-  while (it.hasNext()) it.next().setTrashed(true);
+// El id de la foto va al final del nombre: fecha_vista_id.jpg (las de versiones viejas se llaman id.jpg).
+function photoId_(f) {
+  const m = /(?:^|_)([a-z0-9]{4,40})\.jpg$/i.exec(f.getName());
+  return m ? m[1] : null;
+}
+
+function trashPhoto_(id) {
+  allPhotoFiles_().forEach(f => { if (photoId_(f) === id) f.setTrashed(true); });
+}
+
+// Todas las fotos: las de Photos y sus carpetas por semana, y las de la carpeta vieja "fotos" si existe.
+function allPhotoFiles_() {
+  const out = [];
+  const add = folder => { const it = folder.getFiles(); while (it.hasNext()) { const f = it.next(); if (!f.isTrashed() && /\.jpg$/i.test(f.getName())) out.push(f); } };
+  const root = photosRoot_();
+  add(root);
+  const subs = root.getFolders();
+  while (subs.hasNext()) { const s = subs.next(); if (!s.isTrashed()) add(s); }
+  const old = firstFolder_(getFolder_().getFoldersByName('fotos'));
+  if (old) add(old);
+  return out;
 }
 
 // Carpeta GYM App/Data. Usa la carpeta GYM App que ya tienes; si no la encuentra, la crea.
@@ -178,15 +200,26 @@ function firstFolder_(it) {
   return null;
 }
 
-function photosFolder_() {
+// Carpeta GYM App/Data/Photos (usa la que ya creaste; si no está, la crea).
+function photosRoot_() {
   const props = PropertiesService.getScriptProperties();
-  const id = props.getProperty('PHOTOS_ID');
+  const id = props.getProperty('PHOTOS_ROOT_ID');
   if (id) {
     try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (err) {}
   }
-  const f = getFolder_().createFolder('fotos');
-  props.setProperty('PHOTOS_ID', f.getId());
+  const data = getFolder_();
+  const f = firstFolder_(data.getFoldersByName(PHOTOS_FOLDER)) || data.createFolder(PHOTOS_FOLDER);
+  props.setProperty('PHOTOS_ROOT_ID', f.getId());
   return f;
+}
+
+// Carpeta de la semana en que subes las fotos, por ejemplo Photos/2026-semana52. Solo se crea al subir alguna.
+function weekFolder_() {
+  const ymd = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd').split('-').map(Number);
+  const w = isoWeek_(ymd[0], ymd[1], ymd[2]);
+  const name = w.year + '-semana' + (w.week < 10 ? '0' : '') + w.week;
+  const root = photosRoot_();
+  return firstFolder_(root.getFoldersByName(name)) || root.createFolder(name);
 }
 
 function getFile_(prop, name, create) {

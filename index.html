@@ -90,6 +90,7 @@ body.flash main{animation:fl .5s 3}@keyframes fl{50%{background:rgba(255,107,53,
 .photos .ph{position:relative;aspect-ratio:3/4;background:var(--card2);border-radius:10px;overflow:hidden;cursor:pointer}
 .photos img{width:100%;height:100%;object-fit:cover;display:block}
 .photos .d{position:absolute;left:0;right:0;bottom:0;font-size:11px;padding:3px 5px;background:rgba(0,0,0,.55)}
+.slots{display:grid;grid-template-columns:1fr 1fr;gap:8px}.slot{position:relative;aspect-ratio:3/4;border:1.5px dashed var(--line);border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:4px;color:var(--mut);font-size:14px;cursor:pointer;background:var(--card2)}.slot img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.slot .lb{position:absolute;left:0;right:0;bottom:0;font-size:12px;padding:4px 6px;background:rgba(0,0,0,.55);color:#fff;text-align:left}.slot .del{position:absolute;top:4px;right:4px;background:rgba(0,0,0,.6);border:0;color:#fff;border-radius:8px;width:30px;height:30px;z-index:1}.slot .plus{font-size:26px;line-height:1}
 .photos .ph.sel{outline:3px solid var(--acc)}
 .photos .del{position:absolute;top:4px;right:4px;background:rgba(0,0,0,.6);border:0;color:#fff;border-radius:8px;width:28px;height:28px}
 .cmp{display:grid;grid-template-columns:1fr 1fr;gap:6px}.cmp img{width:100%;border-radius:10px;display:block}
@@ -118,6 +119,9 @@ body.flash main{animation:fl .5s 3}@keyframes fl{50%{background:rgba(255,107,53,
 .exrow .nm{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .exrow .pg{font-size:14px;color:var(--mut);font-variant-numeric:tabular-nums}.exrow.full .pg{color:var(--ok)}.exrow.full .nm{color:var(--mut)}
 .card.open{border:1px solid #3a2619}
+.btn.outline{background:transparent;border:1.5px solid var(--acc);color:var(--acc)}
+.quote{margin:2px 0 12px;font-size:15px;font-style:italic;color:var(--mut)}
+.wk{border-top:1px solid var(--line);padding:8px 0}.wk summary{cursor:pointer;font-weight:600;font-size:15px;list-style:none}.wk summary::-webkit-details-marker{display:none}.wk summary::after{content:' ›';color:var(--mut)}.wk[open] summary::after{content:' ⌄'}
 .linkbtn{background:none;border:0;color:var(--mut);font:600 14px inherit;font-family:inherit;padding:8px 4px;cursor:pointer}
 .rtrow{display:flex;align-items:center;gap:10px}.rtrow .grow{cursor:pointer}
 </style>
@@ -134,7 +138,9 @@ body.flash main{animation:fl .5s 3}@keyframes fl{50%{background:rgba(255,107,53,
  *  - gym-datos.json: tus datos al día.
  *  - gym-datos-dia-anterior.json: la versión del día anterior, por si acaso.
  *  - gym-AAAA-semanaNN.json: una copia por semana (se conservan las últimas 12).
- *  - fotos/: tus fotos de progreso, si activas su respaldo en la app.
+ *  - Photos/: tus fotos de progreso, cuando tocas "Subir fotos ahora" en la app. Van en una carpeta
+ *    por semana de carga (por ejemplo Photos/2026-semana52), que solo se crea si esa semana subes alguna.
+ *    Cada archivo se llama fecha_vista_id.jpg, por ejemplo 2026-12-22_frente_ab12cd34.jpg.
  * Solo responde si la app le manda tu clave secreta (se crea con la función crearClave).
  *
  * Instalación:
@@ -155,6 +161,8 @@ const DATA_FOLDER = 'Data';
 const FILE_NAME = 'gym-datos.json';
 const BACKUP_NAME = 'gym-datos-dia-anterior.json';
 const WEEKLY_KEEP = 12; // copias semanales que se conservan
+const PHOTOS_FOLDER = 'Photos'; // dentro de GYM App/Data
+const VIEWS = { front: 'frente', right: 'lado-derecho', left: 'lado-izquierdo', back: 'espalda' };
 
 function crearClave() {
   const props = PropertiesService.getScriptProperties();
@@ -209,40 +217,40 @@ function doPost(e) {
       }
     }
     case 'photo_list': {
-      const out = [];
-      const it = photosFolder_().getFiles();
-      while (it.hasNext()) {
-        const f = it.next();
-        if (f.isTrashed()) continue;
+      const out = [], seen = {};
+      allPhotoFiles_().forEach(f => {
+        const id = photoId_(f);
+        if (!id || seen[id]) return;
+        seen[id] = true;
         let meta = {};
         try { meta = JSON.parse(f.getDescription() || '{}'); } catch (err) {}
-        out.push({ id: f.getName().replace(/\.jpg$/, ''), date: meta.date || 0, entryId: meta.entryId || null });
-      }
+        out.push({ id: id, date: meta.date || 0, entryId: meta.entryId || null, view: meta.view || null });
+      });
       return reply_({ ok: true, photos: out });
     }
     case 'photo_put': {
       if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
       const m = /^data:(image\/[a-z]+);base64,(.+)$/.exec(req.data || '');
       if (!m) return reply_({ ok: false, error: 'bad_request' });
-      trashByName_(req.id + '.jpg');
-      const blob = Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], req.id + '.jpg');
-      photosFolder_().createFile(blob).setDescription(JSON.stringify({ date: req.date || 0, entryId: req.entryId || null }));
+      trashPhoto_(req.id);
+      const tz = Session.getScriptTimeZone();
+      const day = Utilities.formatDate(new Date(req.date || Date.now()), tz, 'yyyy-MM-dd');
+      const view = VIEWS[req.view] ? req.view : null;
+      const name = day + '_' + (view ? VIEWS[view] : 'foto') + '_' + req.id + '.jpg';
+      const blob = Utilities.newBlob(Utilities.base64Decode(m[2]), m[1], name);
+      weekFolder_().createFile(blob).setDescription(JSON.stringify({ id: req.id, date: req.date || 0, entryId: req.entryId || null, view: view }));
       return reply_({ ok: true });
     }
     case 'photo_get': {
       if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
-      const it = photosFolder_().getFilesByName(req.id + '.jpg');
-      while (it.hasNext()) {
-        const f = it.next();
-        if (f.isTrashed()) continue;
-        const b = f.getBlob();
-        return reply_({ ok: true, data: 'data:' + (b.getContentType() || 'image/jpeg') + ';base64,' + Utilities.base64Encode(b.getBytes()) });
-      }
-      return reply_({ ok: false, error: 'not_found' });
+      const f = allPhotoFiles_().filter(x => photoId_(x) === req.id)[0];
+      if (!f) return reply_({ ok: false, error: 'not_found' });
+      const b = f.getBlob();
+      return reply_({ ok: true, data: 'data:' + (b.getContentType() || 'image/jpeg') + ';base64,' + Utilities.base64Encode(b.getBytes()) });
     }
     case 'photo_del': {
       if (!validId_(req.id)) return reply_({ ok: false, error: 'bad_request' });
-      trashByName_(req.id + '.jpg');
+      trashPhoto_(req.id);
       return reply_({ ok: true });
     }
   }
@@ -285,9 +293,27 @@ function doGet() {
 
 function validId_(id) { return typeof id === 'string' && /^[a-z0-9]{4,40}$/i.test(id); }
 
-function trashByName_(name) {
-  const it = photosFolder_().getFilesByName(name);
-  while (it.hasNext()) it.next().setTrashed(true);
+// El id de la foto va al final del nombre: fecha_vista_id.jpg (las de versiones viejas se llaman id.jpg).
+function photoId_(f) {
+  const m = /(?:^|_)([a-z0-9]{4,40})\.jpg$/i.exec(f.getName());
+  return m ? m[1] : null;
+}
+
+function trashPhoto_(id) {
+  allPhotoFiles_().forEach(f => { if (photoId_(f) === id) f.setTrashed(true); });
+}
+
+// Todas las fotos: las de Photos y sus carpetas por semana, y las de la carpeta vieja "fotos" si existe.
+function allPhotoFiles_() {
+  const out = [];
+  const add = folder => { const it = folder.getFiles(); while (it.hasNext()) { const f = it.next(); if (!f.isTrashed() && /\.jpg$/i.test(f.getName())) out.push(f); } };
+  const root = photosRoot_();
+  add(root);
+  const subs = root.getFolders();
+  while (subs.hasNext()) { const s = subs.next(); if (!s.isTrashed()) add(s); }
+  const old = firstFolder_(getFolder_().getFoldersByName('fotos'));
+  if (old) add(old);
+  return out;
 }
 
 // Carpeta GYM App/Data. Usa la carpeta GYM App que ya tienes; si no la encuentra, la crea.
@@ -308,15 +334,26 @@ function firstFolder_(it) {
   return null;
 }
 
-function photosFolder_() {
+// Carpeta GYM App/Data/Photos (usa la que ya creaste; si no está, la crea).
+function photosRoot_() {
   const props = PropertiesService.getScriptProperties();
-  const id = props.getProperty('PHOTOS_ID');
+  const id = props.getProperty('PHOTOS_ROOT_ID');
   if (id) {
     try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (err) {}
   }
-  const f = getFolder_().createFolder('fotos');
-  props.setProperty('PHOTOS_ID', f.getId());
+  const data = getFolder_();
+  const f = firstFolder_(data.getFoldersByName(PHOTOS_FOLDER)) || data.createFolder(PHOTOS_FOLDER);
+  props.setProperty('PHOTOS_ROOT_ID', f.getId());
   return f;
+}
+
+// Carpeta de la semana en que subes las fotos, por ejemplo Photos/2026-semana52. Solo se crea al subir alguna.
+function weekFolder_() {
+  const ymd = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd').split('-').map(Number);
+  const w = isoWeek_(ymd[0], ymd[1], ymd[2]);
+  const name = w.year + '-semana' + (w.week < 10 ? '0' : '') + w.week;
+  const root = photosRoot_();
+  return firstFolder_(root.getFoldersByName(name)) || root.createFolder(name);
 }
 
 function getFile_(prop, name, create) {
@@ -446,6 +483,7 @@ function migrate(s) {
     s.plan.v = 2;
   }
   s.plan.pair = s.plan.pair || {};
+  s.sugLog = s.sugLog || {};
   s.savedAt = s.savedAt || Date.now();
   s.del = s.del || {}; const old = Date.now() - 120 * DAY; Object.keys(s.del).forEach(id => { if (s.del[id] < old) delete s.del[id]; });
   s.sync = Object.assign({ url: '', key: '', auto: true, photos: false, base: 0, pushed: 0, last: 0, err: '', conflict: false, remoteAt: 0, delPhotos: [] }, s.sync || {});
@@ -473,6 +511,9 @@ const idb = {
   all() { return this.run('readonly', s => s.getAll()); }, clear() { return this.run('readwrite', s => s.clear()); }
 };
 let PHOTOS = []; const URLS = {};
+const VIEWS = [['front', 'Frente'], ['right', 'Lado derecho'], ['left', 'Lado izquierdo'], ['back', 'Espalda']];
+const viewName = v => (VIEWS.find(x => x[0] === v) || [])[1] || '';
+const photoLabel = p => fmtDate(p.date) + (p.view ? ' · ' + viewName(p.view) : '');
 async function loadPhotos() { try { PHOTOS = (await idb.all()).sort((a, b) => b.date - a.date); PHOTOS.forEach(p => { if (!URLS[p.id]) URLS[p.id] = URL.createObjectURL(p.blob); }); } catch (e) { PHOTOS = []; } }
 function compress(file, max = 1280) {
   return new Promise((res, rej) => {
@@ -661,7 +702,8 @@ function buildSummary() {
   const m = plannedSets(); L.push('', 'SERIES SEMANALES PLANEADAS POR MÚSCULO: ' + Object.entries(m).map(([g, n]) => `${MUS[g]} ${n}`).join(', '));
   const B = [...S.body].sort((a, b) => a.date - b.date).slice(-8);
   if (B.length) { L.push('', 'MEDIDAS CORPORALES:'); B.forEach(b => L.push(`- ${fmtDate(b.date)}: ` + [b.weight !== '' && b.weight != null ? `peso ${fmtW(conv(b.weight, b.wu, u))} ${u}` : '', b.fat !== '' && b.fat != null ? `grasa ${b.fat}%` : '', b.visc !== '' && b.visc != null ? `grasa visceral ${b.visc}` : '', b.muscle !== '' && b.muscle != null ? `músculo esquelético ${fmtW(conv(b.muscle, b.wu, u))} ${u}` : '', has(b.rmr) ? `metabolismo en reposo ${b.rmr} kcal` : '', imcOf(b) != null ? `IMC ${imcOf(b)}` : '', ...['waist', 'hip', 'chest', 'arm', 'thigh'].filter(k => b[k] !== '' && b[k] != null).map(k => `${BODYF[k]} ${b[k]} cm`), b.notes ? `nota: ${b.notes}` : ''].filter(Boolean).join(', '))); }
-  if (num(S.settings.height)) L.push(`Estatura: ${S.settings.height} cm`);
+  const wks = Object.keys(S.sugLog || {}).sort().slice(-8);
+  if (wks.length) { L.push('', 'SUGERENCIAS DE LA APP POR SEMANA:'); wks.forEach(k => { L.push(`${wkLabel(k)}:`); const it = S.sugLog[k].items; it.length ? it.forEach(x => L.push(`- [${x.tag}] ${x.t}`)) : L.push('- Todo en orden.'); }); }
   L.push(`Fotos de progreso guardadas: ${PHOTOS.length}`);
   const sg = suggestions(); if (sg.length) { L.push('', 'SUGERENCIAS AUTOMÁTICAS DE LA APP:'); sg.forEach(s => L.push('- ' + s.t.replace(/<[^>]+>/g, ''))); }
   L.push('', 'Con base en esto, ¿qué ejercicios o cambios me recomiendas para mejorar? Mi objetivo: (escríbelo aquí)');
@@ -669,8 +711,26 @@ function buildSummary() {
 }
 const BODYF = { waist: 'cintura', hip: 'cadera', chest: 'pecho', arm: 'brazo', thigh: 'muslo' };
 const has = x => x !== '' && x != null && !isNaN(x);
-// IMC = peso (kg) / estatura (m)². Necesita tu estatura en Ajustes.
-function imcOf(b) { const h = num(S.settings.height); if (!h || !has(b.weight)) return null; const kg = toKg(b.weight, b.wu); return Math.round(kg / Math.pow(h / 100, 2) * 10) / 10; }
+// IMC: lo capturas tú en cada registro (lo da tu báscula o tu nutriólogo).
+function imcOf(b) { if (has(b.imc)) return +b.imc; const h = num(S.settings.height); if (!h || !has(b.weight)) return null; return Math.round(toKg(b.weight, b.wu) / Math.pow(h / 100, 2) * 10) / 10; }
+
+/* ===================== frase del día ===================== */
+const FRASES = ['Nadie se arrepiente de haber entrenado.', 'Hoy cuenta aunque sea poco.', 'La constancia le gana a la intensidad.', 'Una serie más que la semana pasada.', 'El progreso se ve en semanas, no en días.', 'Primero la técnica, luego el peso.', 'Lo difícil es llegar; lo demás es repetir.', 'Descansar también es parte del plan.', 'Tu yo de dentro de 3 meses te lo agradece.', 'Pequeñas subidas de carga, grandes cambios.', 'Si hoy no puedes con todo, haz lo esencial.', 'Duerme bien: ahí es donde creces.', 'Compite contra tu último entreno.', 'Lento y controlado vale más que rápido y feo.', 'Las ganas van y vienen; el hábito se queda.', 'Come proteína en cada comida.', 'Cada entreno es un voto por la persona que quieres ser.', 'Mejor 30 minutos hoy que 2 horas nunca.', 'El músculo responde a lo que repites, no a lo que planeas.', 'Mide, ajusta, repite.', 'Tómate el descanso entre series en serio.', 'Hoy toca hacerlo, no pensarlo.', 'Calienta bien: es la mejor inversión del día.', 'La disciplina es elegir lo que quieres más sobre lo que quieres ahora.', 'Un mal día de gym sigue siendo un buen día.', 'Bebe agua antes, durante y después.', 'La última repetición buena es la que más enseña.', 'Lo que no se registra no se mejora.', 'Paciencia: los resultados llegan a quien no se va.', 'Entrena con cabeza para entrenar muchos años.', 'Hoy es una buena semana para subir 2.5 kg.'];
+function fraseHoy() { const d = new Date(), y0 = new Date(d.getFullYear(), 0, 0); return FRASES[Math.floor((d - y0) / DAY) % FRASES.length]; }
+
+/* ===================== sugerencias por semana ===================== */
+// Cada semana guarda las sugerencias que te dio la app, para revisarlas después con Claude.
+const plain = h => String(h).replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+const weekKey = k => addDays(k, -wdOf(k));
+function logSuggestions() {
+  if (S.seed) return;
+  const wk = weekKey(todayKey()), items = suggestions().map(x => ({ k: x.k, tag: x.tag, t: plain(x.t) }));
+  const old = S.sugLog[wk]; if (old && JSON.stringify(old.items) === JSON.stringify(items)) return;
+  S.sugLog[wk] = { at: Date.now(), items };
+  Object.keys(S.sugLog).sort().slice(0, -26).forEach(k => delete S.sugLog[k]);
+  if (S.sync) S.sync.logDirty = true; saveMeta(); scheduleSync();
+}
+const wkLabel = k => `Semana del ${fmtDate(new Date(k + 'T12:00').getTime())}`;
 
 /* ===================== vistas ===================== */
 const ICONS = {
@@ -729,7 +789,7 @@ function vToday() {
   const mon = addDays(t, -wdOf(t)), week = [...Array(7)].map((_, k) => addDays(mon, k));
   const planned = week.filter(k => planFor(k)).length, doneW = week.filter(k => doneOn(k)).length;
   const fecha = new Date().toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' });
-  let h = `<div class="top"><div><div class="muted small" style="text-transform:capitalize">${fecha}</div><h1>Hoy</h1></div>${syncReady() && !S.active ? '<button class="btn sm" data-a="saveClose">Guardar y cerrar</button>' : ''}</div>`;
+  let h = `<div class="top"><div><div class="muted small" style="text-transform:capitalize">${fecha}</div><h1>Hoy</h1></div>${syncReady() && !S.active ? '<button class="btn sm" data-a="saveClose">Guardar y cerrar</button>' : ''}</div><p class="quote">${esc(fraseHoy())}</p>`;
   if (missed) h += `<div class="warnbox"><b>Ayer tocaba ${esc(rname(yp))}</b> y no lo registraste.<div class="row gap wrap" style="margin-top:8px"><button class="btn sm primary" data-a="shift" data-k="${y}">Recorrer desde ayer</button><button class="btn sm" data-a="skipDay" data-k="${y}">Saltarlo</button></div></div>`;
   // tarjeta principal
   h += '<div class="card hero">';
@@ -858,7 +918,10 @@ function vHistory() {
 }
 
 function vProgress() {
+  logSuggestions();
   const sg = suggestions(); const u = S.settings.unit;
+  const thisWk = weekKey(todayKey()), pastWks = Object.keys(S.sugLog).filter(k => k < thisWk).sort().reverse();
+  const nUp = PHOTOS.filter(p => !(S.sync.upPhotos || []).includes(p.id)).length;
   const BS = [['Peso', 'weight', true, false], ['IMC', 'imc', false, false], ['% grasa', 'fat', false, false], ['Grasa visceral', 'visc', false, false], ['Músculo esquelético', 'muscle', true, true], ['Metabolismo (kcal)', 'rmr', false, true], ['Cintura (cm)', 'waist', false, false], ['Brazo (cm)', 'arm', false, true]].map(([l, f, useU, goodUp]) => ({ l: useU ? `${l} (${u})` : l, f, useU, goodUp, arr: bodySeries(f) }));
   const val = (b, x) => x.f === 'imc' ? imcOf(b) : x.useU ? conv(b[x.f], b.wu, u) : b[x.f];
   const first = S.body.length ? Math.min(...S.body.map(b => b.date)) : 0;
@@ -868,11 +931,11 @@ function vProgress() {
   <div class="sec">Sugerencias</div>
   ${sg.length ? Object.values(sg.reduce((g, s) => { (g[s.tag] = g[s.tag] || { k: s.k, tag: s.tag, items: [] }).items.push(s.t); return g; }, {})).map(g => `<div class="card"><span class="tag ${g.k}">${g.tag}</span>${g.items.map(t => `<div class="small" style="margin:6px 0">${t}</div>`).join('')}</div>`).join('') : '<div class="card small muted">Todo en orden por ahora.</div>'}
   <button class="btn wide" data-a="copySummary">Copiar resumen para Claude</button>
-  <p class="muted xs">Estas sugerencias salen de reglas dentro de la app y funcionan sin señal. Para un análisis más profundo, copia el resumen y pégalo en tu chat con Claude.</p>
+  <p class="muted xs">Estas sugerencias salen de reglas dentro de la app y funcionan sin señal. Cada semana se guardan solas (y se respaldan en tu Drive); el resumen para Claude incluye las últimas 8 semanas para que las revisemos juntos.</p>
+  ${pastWks.length ? `<div class="card"><b>Semanas anteriores</b>${pastWks.map(k => { const it = S.sugLog[k].items; return `<details class="wk"><summary>${wkLabel(k)} · ${it.length ? it.length + (it.length === 1 ? ' sugerencia' : ' sugerencias') : 'todo en orden'}</summary>${it.map(x => `<div class="small" style="margin:6px 0"><span class="tag ${esc(x.k)}">${esc(x.tag)}</span> ${esc(x.t)}</div>`).join('')}</details>`; }).join('')}</div>` : ''}
 
   <div class="sec">Cuerpo</div>
   <div class="card"><div class="stats six">${BS.slice(0, 6).map(stat).join('')}</div>
-    ${!num(S.settings.height) && S.body.some(b => has(b.weight)) ? '<p class="muted xs" style="text-align:center;margin-top:8px">Pon tu estatura en Ajustes para ver tu IMC.</p>' : ''}
     ${first ? `<p class="muted xs" style="text-align:center;margin-top:8px">Último registro y cambio desde ${fmtDate(first)}</p>` : ''}
     ${BS.filter(x => x.arr.length >= 2).map(x => `<div class="muted xs" style="margin-top:10px">${x.l}</div>${chart(x.arr.map(b => ({ x: b.date, y: val(b, x) })))}`).join('')}
   </div>
@@ -880,8 +943,10 @@ function vProgress() {
   ${S.body.length ? `<div class="card">${[...S.body].sort((a, b) => b.date - a.date).map(b => `<div class="list-line" data-a="bodyForm" data-id="${b.id}" style="cursor:pointer"><span>${fmtDate(b.date)}</span><span class="muted small">${[b.weight !== '' && b.weight != null ? fmtW(conv(b.weight, b.wu, u)) + ' ' + u : '', b.fat !== '' && b.fat != null ? b.fat + '%' : '', imcOf(b) != null ? 'IMC ' + imcOf(b) : '', (b.photos || []).length ? '📷 ' + b.photos.length : ''].filter(Boolean).join(' · ') || 'notas'}</span></div>`).join('')}</div>` : ''}
 
   <div class="sec">Fotos</div>
-  ${PHOTOS.length ? `<div class="photos">${PHOTOS.map(p => `<div class="ph" data-a="viewPhoto" data-id="${p.id}"><img src="${URLS[p.id]}" alt=""><div class="d">${fmtDate(p.date)}</div></div>`).join('')}</div>
+  ${PHOTOS.length ? `<div class="photos">${PHOTOS.map(p => `<div class="ph" data-a="viewPhoto" data-id="${p.id}"><img src="${URLS[p.id]}" alt=""><div class="d">${photoLabel(p)}</div></div>`).join('')}</div>
   ${PHOTOS.length >= 2 ? '<button class="btn wide" data-a="compare">Comparar dos fotos</button>' : ''}` : '<p class="muted small">Agrega fotos desde "Registrar medidas y fotos".</p>'}
+  ${syncReady() ? `<div class="card"><div class="row between"><span class="small">En Drive: ${nUp ? `<b>${nUp} sin subir</b>` : 'todas tus fotos'}</span><button class="btn sm" data-a="syncPhotos" ${syncing ? 'disabled' : ''}>Subir fotos ahora</button></div>
+    <p class="muted xs">Las fotos se guardan en tu celular al registrarlas. A Drive solo suben cuando tocas este botón, para no gastar tus datos; mejor en wifi. Quedan en GYM App/Data/Photos, en una carpeta por semana. También baja las que estén en Drive y no tengas aquí.</p></div>` : ''}
 
   <div class="sec">Fuerza por ejercicio</div>
   <div class="card">${exs.map(ex => { const h = historyOf(ex.id); const b = conv(bestE1(h[h.length - 1].e), 'kg', ex.unit), f = conv(bestE1(h[0].e), 'kg', ex.unit); const d = b - f; return `<div class="list-line" data-a="exHist" data-x="${ex.id}" style="cursor:pointer"><span class="grow">${esc(ex.name)}</span><span class="small">${fmtW(r05(b))} ${ex.unit}${h.length > 1 ? ` <span class="xs ${d >= 0 ? 'ok' : 'acc'}">${d >= 0 ? '+' : ''}${fmtW(r05(d))}</span>` : ''}</span></div>`; }).join('') || '<span class="muted small">Sin datos</span>'}</div>
@@ -901,8 +966,7 @@ function vSettings() {
   return `<div class="top"><h1>Ajustes</h1></div>
   <div class="card"><b>Unidad preferida</b><p class="muted small">Se usa para ejercicios nuevos, tu peso corporal y los totales. Cada ejercicio puede tener la suya: toca el botón kg/lb en el ejercicio.</p>
     <select data-in="unit"><option value="kg" ${st.unit === 'kg' ? 'selected' : ''}>Kilos (kg)</option><option value="lb" ${st.unit === 'lb' ? 'selected' : ''}>Libras (lb)</option></select>
-    <p class="muted xs" style="margin-top:6px">Al cambiarla, la app te pregunta si también quieres pasar todos tus ejercicios a esa unidad.</p>
-    <label class="field">Tu estatura (cm), para calcular el IMC<input data-in="height" inputmode="numeric" placeholder="por ejemplo 175" value="${esc(st.height ?? '')}"></label></div>
+    <p class="muted xs" style="margin-top:6px">Al cambiarla, la app te pregunta si también quieres pasar todos tus ejercicios a esa unidad.</p></div>
   <div class="card"><b>Descanso entre series</b><p class="muted small">El temporizador arranca solo al marcar una serie. Cada ejercicio puede tener su propio descanso.</p>
     <div class="row gap"><div class="stepper grow"><button data-a="rest" data-d="-15">−</button><input value="${mmss(st.rest)}" readonly><button data-a="rest" data-d="15">+</button></div></div>
     <label class="switch"><span>Sonido al terminar</span><input type="checkbox" data-in="sound" ${st.sound ? 'checked' : ''}></label>
@@ -911,13 +975,12 @@ function vSettings() {
   ${syncReady() ? `<p class="small" style="margin-top:6px">Conectado. Este celular y tu Drive se mantienen iguales: se sincroniza al abrir la app y unos segundos después de cada cambio, cuando hay señal.</p>
     <p id="syncStatus" class="small ${S.sync.err ? 'acc' : S.sync.last ? 'ok' : 'muted'}">${esc(syncStatusText())}</p>
     <div class="row gap wrap" style="margin-top:10px"><button class="btn primary" data-a="syncNow" ${syncing ? 'disabled' : ''}>Sincronizar ahora</button><button class="btn" data-a="saveClose" ${syncing ? 'disabled' : ''}>Guardar y cerrar</button><button class="btn danger" data-a="syncOff">Desconectar</button></div>
-    <div class="row between" style="margin-top:12px"><span class="small">Fotos: ${(() => { const n = PHOTOS.filter(p => !(S.sync.upPhotos || []).includes(p.id)).length; return n ? `${n} sin subir` : 'todas en Drive'; })()}</span><button class="btn sm" data-a="syncPhotos" ${syncing ? 'disabled' : ''}>Subir fotos ahora</button></div>
-    <p class="muted xs">Las fotos no se suben solas, para no gastar tus datos móviles. Tócalo cuando estés en wifi; también baja las que estén en Drive y no tengas aquí.</p>
+    <p class="muted xs">Las fotos se suben a mano desde Progreso → Fotos.</p>
     <p class="muted xs">Si usas la app en dos dispositivos, la app junta los entrenos y medidas de ambos. Tus datos quedan en GYM App/Data de tu Drive, con una copia del día anterior y una por semana.</p>
-    <button class="linkbtn" data-a="copyGs">Copiar el código del script</button></div>`
+    <button class="btn outline wide" data-a="copyGs" style="margin-top:8px">Copiar el código del script</button></div>`
   : `<p class="muted small">Guarda tus datos en tu propio Google Drive y tenlos al día en tu celular. Los pasos están en el README.</p>
     <p id="syncStatus" class="small ${S.sync.err ? 'acc' : 'muted'}">${S.sync.err ? esc(S.sync.err) : ''}</p>
-    <button class="btn ghost wide" data-a="copyGs">Copiar el código del script</button>
+    <button class="btn outline wide" data-a="copyGs">Copiar el código del script</button>
     ${S.syncDraft ? '<p class="xs acc">Tienes cambios sin guardar en la URL o la clave. Toca Conectar.</p>' : ''}
     <label class="field">URL del script<input id="sy_url" value="${esc((S.syncDraft || S.sync).url)}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
     <label class="field">Clave<input id="sy_key" value="${esc((S.syncDraft || S.sync).key)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
@@ -926,7 +989,7 @@ function vSettings() {
   <div class="card"><b>Biblioteca de ejercicios</b><p class="muted small">${Object.keys(S.exercises).length} ejercicios. Tócalos para editar nombre, unidad, rango de reps o descanso.</p>
     ${Object.values(S.exercises).sort((a, b) => a.name.localeCompare(b.name)).map(ex => `<div class="list-line" data-a="editEx" data-x="${ex.id}" style="cursor:pointer"><span>${esc(ex.name)}</span><span class="muted xs">${MUS[ex.muscle]}${ex.type === 'w' ? ' · ' + ex.unit : ''}</span></div>`).join('')}</div>
   <button class="btn danger wide" data-a="reset">Restablecer la app</button>
-  <p class="muted xs" style="text-align:center">Gym v8 · funciona sin internet</p>
+  <p class="muted xs" style="text-align:center">Gym v10 · funciona sin internet</p>
   <p class="muted xs" style="text-align:center" id="usage"></p>`;
 }
 
@@ -1027,21 +1090,34 @@ function saveEx(id) {
 let pendingPhotos = [];
 function bodyForm(id) {
   pendingPhotos = [];
-  const b = id ? S.body.find(x => x.id === id) : { date: Date.now(), weight: '', wu: S.settings.unit, fat: '', visc: '', muscle: '', rmr: '', waist: '', hip: '', chest: '', arm: '', thigh: '', notes: '', photos: [] };
+  const b = id ? S.body.find(x => x.id === id) : { date: Date.now(), weight: '', wu: S.settings.unit, fat: '', visc: '', muscle: '', rmr: '', imc: '', waist: '', hip: '', chest: '', arm: '', thigh: '', notes: '', photos: [] };
   const v = x => x === '' || x == null ? '' : fmtW(x);
   modal(`<h2>${id ? 'Editar registro' : 'Registrar medidas'}</h2>
   <label class="field">Fecha<input type="date" id="b_date" value="${isoDay(b.date)}"></label>
   <div class="grid2"><label class="field">Peso<input id="b_w" inputmode="decimal" value="${v(b.weight)}"></label><label class="field">Unidad<select id="b_wu"><option ${b.wu === 'kg' ? 'selected' : ''}>kg</option><option ${b.wu === 'lb' ? 'selected' : ''}>lb</option></select></label></div>
-  <p class="muted xs" id="b_imc">${num(S.settings.height) ? 'IMC: ' + (imcOf(b) ?? '–') + ` (con tu estatura de ${S.settings.height} cm)` : 'Pon tu estatura en Ajustes y la app calcula tu IMC.'}</p>
-  <div class="grid2"><label class="field">% de grasa<input id="b_fat" inputmode="decimal" value="${v(b.fat)}"></label><label class="field">Grasa visceral<input id="b_visc" inputmode="decimal" placeholder="nivel" value="${v(b.visc)}"></label></div>
+  <div class="grid3"><label class="field">IMC<input id="b_imc" inputmode="decimal" value="${v(has(b.imc) ? b.imc : imcOf(b))}"></label><label class="field">% de grasa<input id="b_fat" inputmode="decimal" value="${v(b.fat)}"></label><label class="field">Grasa visceral<input id="b_visc" inputmode="decimal" placeholder="nivel" value="${v(b.visc)}"></label></div>
   <div class="grid2"><label class="field">Músculo esquelético<input id="b_muscle" inputmode="decimal" placeholder="misma unidad del peso" value="${v(b.muscle)}"></label><label class="field">Metabolismo en reposo<input id="b_rmr" inputmode="numeric" placeholder="kcal" value="${v(b.rmr)}"></label></div>
   <div class="grid3">${Object.entries(BODYF).map(([k, l]) => `<label class="field">${l[0].toUpperCase() + l.slice(1)} (cm)<input id="b_${k}" inputmode="decimal" value="${v(b[k])}"></label>`).join('')}</div>
   <label class="field">Notas<input id="b_notes" value="${esc(b.notes)}"></label>
   <div class="sec">Fotos</div>
-  <div class="photos" id="b_ph">${(b.photos || []).map(pid => URLS[pid] ? `<div class="ph" id="ph_${pid}"><img src="${URLS[pid]}" alt=""><button class="del" data-a="delPhoto" data-id="${pid}" data-b="${id}">✕</button></div>` : '').join('')}</div>
-  <label class="btn wide" style="display:block;text-align:center">+ Agregar fotos<input type="file" id="b_files" accept="image/*" multiple hidden></label>
+  <p class="muted xs">Toma las 4 con la misma luz y distancia para poder compararlas. Cada una es opcional.</p>
+  <div class="slots" id="b_ph" data-b="${id || ''}">${VIEWS.map(([v]) => slotHtml(v, id)).join('')}</div>
+  ${(() => { const old = PHOTOS.filter(p => (b.photos || []).includes(p.id) && !VIEWS.some(x => x[0] === p.view)); return old.length ? `<div class="muted xs" style="margin-top:8px">Otras fotos de este registro</div><div class="photos">${old.map(p => `<div class="ph" id="ph_${p.id}"><img src="${URLS[p.id]}" alt=""><button class="del" data-a="delPhoto" data-id="${p.id}" data-b="${id}">✕</button></div>`).join('')}</div>` : ''; })()}
   <button class="btn primary wide" data-a="saveBody" data-id="${id || ''}">Guardar</button>
   ${id ? `<button class="btn danger wide" data-a="delBody" data-id="${id}">Eliminar registro</button>` : ''}`);
+}
+// Un lugar por vista: frente, lado derecho, lado izquierdo y espalda.
+function slotHtml(v, bid) {
+  const b = bid ? S.body.find(x => x.id === bid) : null;
+  const pend = pendingPhotos.find(p => p.view === v), saved = b ? PHOTOS.find(p => (b.photos || []).includes(p.id) && p.view === v) : null;
+  if (pend) return `<div class="slot" id="slot_${v}"><img src="${URLS[pend.id]}" alt=""><button class="del" data-a="delPending" data-id="${pend.id}">✕</button><div class="lb">${viewName(v)}</div></div>`;
+  if (saved && URLS[saved.id]) return `<div class="slot" id="slot_${v}"><img src="${URLS[saved.id]}" alt=""><button class="del" data-a="delPhoto" data-id="${saved.id}" data-b="${bid}">✕</button><div class="lb">${viewName(v)}</div></div>`;
+  return `<label class="slot" id="slot_${v}"><span class="plus">+</span><span>${viewName(v)}</span><input type="file" class="b_file" data-view="${v}" accept="image/*" hidden></label>`;
+}
+const refreshSlot = v => { const el = document.getElementById('slot_' + v); if (el) el.outerHTML = slotHtml(v, $('#b_ph').dataset.b || null); };
+async function onSlotFile(v, f) {
+  try { const blob = await compress(f); const pid = uid(); pendingPhotos = pendingPhotos.filter(p => p.view !== v); pendingPhotos.push({ id: pid, blob, view: v }); URLS[pid] = URL.createObjectURL(blob); refreshSlot(v); }
+  catch (e) { toast('No pude leer esa foto'); }
 }
 async function onFiles(files) {
   const box = $('#b_ph');
@@ -1052,8 +1128,8 @@ async function saveBody(id) {
   const dateStr = $('#b_date').value; const date = dateStr ? new Date(dateStr + 'T12:00').getTime() : Date.now();
   let b = id ? S.body.find(x => x.id === id) : null;
   if (!b) { b = { id: uid(), photos: [] }; S.body.push(b); }
-  Object.assign(b, { date, weight: g('w'), wu: $('#b_wu').value, fat: g('fat'), visc: g('visc'), muscle: g('muscle'), rmr: g('rmr'), notes: $('#b_notes').value.trim() }); Object.keys(BODYF).forEach(k => b[k] = g(k));
-  try { for (const p of pendingPhotos) { await idb.put({ id: p.id, blob: p.blob, date, entryId: b.id }); b.photos.push(p.id); } } catch (e) { toast('No se pudieron guardar las fotos'); }
+  Object.assign(b, { date, weight: g('w'), wu: $('#b_wu').value, fat: g('fat'), visc: g('visc'), muscle: g('muscle'), rmr: g('rmr'), imc: g('imc'), notes: $('#b_notes').value.trim() }); Object.keys(BODYF).forEach(k => b[k] = g(k));
+  try { for (const p of pendingPhotos) { await idb.put({ id: p.id, blob: p.blob, date, entryId: b.id, view: p.view || null }); b.photos.push(p.id); } } catch (e) { toast('No se pudieron guardar las fotos'); }
   // si cambió la fecha, actualiza la de sus fotos
   try { for (const pid of b.photos) { const p = PHOTOS.find(x => x.id === pid); if (p && p.date !== date) await idb.put({ ...p, date }); } } catch (e) { }
   pendingPhotos = []; save(true); await loadPhotos(); closeModal(); render(); toast('Guardado');
@@ -1061,10 +1137,11 @@ async function saveBody(id) {
 async function delPhoto(pid, bid) {
   if (!confirm('¿Eliminar esta foto?')) return;
   await idb.del(pid); S.sync.delPhotos.push(pid); const b = S.body.find(x => x.id === bid); if (b) b.photos = b.photos.filter(x => x !== pid);
-  save(true); await loadPhotos(); document.getElementById('ph_' + pid)?.remove(); if (!$('#modal').querySelector('#b_ph')) { closeModal(); render(); }
+  const v = PHOTOS.find(x => x.id === pid)?.view;
+  save(true); await loadPhotos(); document.getElementById('ph_' + pid)?.remove(); if (v && $('#slot_' + v)) refreshSlot(v); if (!$('#modal').querySelector('#b_ph')) { closeModal(); render(); }
 }
 function comparePhotos() {
-  const opts = sel => PHOTOS.map((p, k) => `<option value="${p.id}" ${k === sel ? 'selected' : ''}>${fmtDate(p.date)}</option>`).join('');
+  const opts = sel => PHOTOS.map((p, k) => `<option value="${p.id}" ${k === sel ? 'selected' : ''}>${photoLabel(p)}</option>`).join('');
   modal(`<h2>Comparar</h2><div class="grid2"><select id="c1">${opts(PHOTOS.length - 1)}</select><select id="c2">${opts(0)}</select></div><div class="cmp" id="cmp" style="margin-top:10px"></div>`);
   const upd = () => { $('#cmp').innerHTML = `<img src="${URLS[$('#c1').value]}" alt=""><img src="${URLS[$('#c2').value]}" alt="">`; };
   $('#c1').onchange = upd; $('#c2').onchange = upd; upd();
@@ -1114,6 +1191,7 @@ function mergeStates(L, R, lAt, rAt) {
   const union = (a = [], b = []) => { const m = {}; a.forEach(x => m[x.id] = x); b.forEach(x => m[x.id] = x); return Object.values(m).filter(x => !del[x.id]); };
   out.sessions = union(R.sessions, L.sessions); out.body = union(R.body, L.body);
   out.exercises = { ...(R.exercises || {}), ...(L.exercises || {}) }; out.del = del;
+  out.sugLog = { ...(R.sugLog || {}) }; Object.entries(L.sugLog || {}).forEach(([k, v]) => { if (!out.sugLog[k] || (v.at || 0) > (out.sugLog[k].at || 0)) out.sugLog[k] = v; });
   delete out.sync; delete out.syncDraft; delete out.seed; return out;
 }
 function applyState(st, at) {
@@ -1130,7 +1208,7 @@ async function syncNow({ auto = false } = {}) {
     for (let tries = 0; tries < 3; tries++) {
       const g = await api({ action: 'get' }); if (!g.ok) throw new Error(g.error || 'error');
       const remote = g.data && g.data.state ? g.data : null, rAt = remote ? remote.savedAt || 0 : 0;
-      const localDirty = S.savedAt > c.pushed, remoteChanged = !!remote && rAt !== c.base;
+      const localDirty = S.savedAt > c.pushed || !!c.logDirty, remoteChanged = !!remote && rAt !== c.base;
       if (remote && remoteChanged && (S.seed || !localDirty)) {          // solo Drive cambió (o este celular está recién instalado): traer
         applyState(remote.state, rAt); c.base = rAt; c.pushed = rAt; changedHere = true; break;
       }
@@ -1138,10 +1216,11 @@ async function syncNow({ auto = false } = {}) {
       if (remote && remoteChanged) {                                      // los dos cambiaron: juntar
         applyState(mergeStates(S, remote.state, S.savedAt, rAt), Math.max(Date.now(), rAt + 1)); changedHere = true;
       }
+      if (!remoteChanged && c.logDirty) S.savedAt = Math.max(Date.now(), S.savedAt + 1);  // solo cambió el historial de sugerencias
       const p = payload(); const r = await api({ action: 'put', data: p, base: remote ? rAt : c.base });
       if (r.conflict) continue;                                           // alguien guardó al mismo tiempo: vuelve a leer y junta
       if (!r.ok) throw new Error(r.error || 'error');
-      c.base = r.savedAt; c.pushed = p.savedAt; break;
+      c.base = r.savedAt; c.pushed = p.savedAt; c.logDirty = false; break;
     }
     if (c.delPhotos.length) await syncPhotos({ transfer: false });
     c.last = Date.now(); c.err = ''; saveMeta();
@@ -1167,10 +1246,10 @@ async function syncPhotos({ transfer = true } = {}) {
   if (!transfer) return;
   const list = await api({ action: 'photo_list' }); if (!list.ok) throw new Error(list.error || 'foto');
   const remote = new Set(list.photos.map(p => p.id)), local = await idb.all(), localIds = new Set(local.map(p => p.id));
-  for (const p of local) { if (remote.has(p.id)) continue; const r = await api({ action: 'photo_put', id: p.id, date: p.date, entryId: p.entryId, data: await blobToDataURL(p.blob) }, 120000); if (!r.ok) throw new Error(r.error || 'foto'); }
+  for (const p of local) { if (remote.has(p.id)) continue; const r = await api({ action: 'photo_put', id: p.id, date: p.date, entryId: p.entryId, view: p.view || null, data: await blobToDataURL(p.blob) }, 120000); if (!r.ok) throw new Error(r.error || 'foto'); }
   c.upPhotos = [...new Set([...list.photos.map(p => p.id), ...local.map(p => p.id)])]; saveMeta();
   let got = 0;
-  for (const m of list.photos) { if (localIds.has(m.id)) continue; const g = await api({ action: 'photo_get', id: m.id }, 120000); if (g.ok && g.data) { await idb.put({ id: m.id, date: m.date, entryId: m.entryId, blob: await (await fetch(g.data)).blob() }); got++; } }
+  for (const m of list.photos) { if (localIds.has(m.id)) continue; const g = await api({ action: 'photo_get', id: m.id }, 120000); if (g.ok && g.data) { await idb.put({ id: m.id, date: m.date, entryId: m.entryId, view: m.view || null, blob: await (await fetch(g.data)).blob() }); got++; } }
   if (got) await loadPhotos();
   return got;
 }
@@ -1179,7 +1258,7 @@ async function photosNow() {
   syncing = true; updSyncUI(); toast('Subiendo fotos…');
   try { const got = await syncPhotos(); S.sync.err = ''; saveMeta(); toast(got ? `Fotos al día; bajé ${got} de Drive` : 'Fotos al día en tu Drive'); }
   catch (e) { S.sync.err = errMsg(e); saveMeta(); toast(S.sync.err); }
-  finally { syncing = false; updSyncUI(); if (UI.tab === 'set' || UI.tab === 'prog') render(); }
+  finally { syncing = false; updSyncUI(); if (UI.tab === 'prog' && !UI.view) render(); }
 }
 function saveSyncDraft() {
   const u = $('#sy_url'), k = $('#sy_key'); if (!u || !k) return;
@@ -1300,8 +1379,8 @@ document.addEventListener('click', async ev => {
     case 'saveBody': saveBody(d.id); break;
     case 'delBody': { const b = S.body.find(x => x.id === d.id); if (b && confirm('¿Eliminar este registro y sus fotos?')) { for (const pid of b.photos || []) { await idb.del(pid).catch(() => { }); S.sync.delPhotos.push(pid); } S.body = S.body.filter(x => x !== b); S.del[b.id] = Date.now(); save(true); await loadPhotos(); closeModal(); render(); } break; }
     case 'delPhoto': delPhoto(d.id, d.b); break;
-    case 'delPending': pendingPhotos = pendingPhotos.filter(p => p.id !== d.id); document.getElementById('ph_' + d.id)?.remove(); break;
-    case 'viewPhoto': { const p = PHOTOS.find(x => x.id === d.id); modal(`<h2>${fmtDate(p.date)}</h2><img src="${URLS[p.id]}" style="width:100%;border-radius:12px" alt="">`); break; }
+    case 'delPending': { const pv = pendingPhotos.find(p => p.id === d.id)?.view; pendingPhotos = pendingPhotos.filter(p => p.id !== d.id); document.getElementById('ph_' + d.id)?.remove(); if (pv) refreshSlot(pv); break; }
+    case 'viewPhoto': { const p = PHOTOS.find(x => x.id === d.id); modal(`<h2>${photoLabel(p)}</h2><img src="${URLS[p.id]}" style="width:100%;border-radius:12px" alt="">`); break; }
     case 'compare': comparePhotos(); break;
     // ajustes
     case 'setUnit': S.settings.unit = d.u; save(); render(); break;
@@ -1322,11 +1401,9 @@ document.addEventListener('input', ev => {
   const el = ev.target;
   if (el.id === 'pq') { renderPick(el.value); return; }
   if (el.id === 'sy_url' || el.id === 'sy_key') { saveSyncDraft(); return; }
-  if ((el.id === 'b_w' || el.id === 'b_wu') && $('#b_imc') && num(S.settings.height)) { const i = imcOf({ weight: num($('#b_w').value), wu: $('#b_wu').value }); $('#b_imc').textContent = `IMC: ${i ?? '–'} (con tu estatura de ${S.settings.height} cm)`; return; }
   const d = el.dataset; if (!d.in) return;
   if (d.in === 'unit') { const u = el.value; if (u === S.settings.unit) return; S.settings.unit = u; if (confirm(`¿Pasar también todos tus ejercicios a ${u}? Tu historial se convierte solo al mostrarlo.`)) Object.values(S.exercises).forEach(ex => { if (ex.type === 'w') ex.unit = u; }); save(); render(); toast(`Unidad: ${u}`); return; }
   if (d.in === 'rtname') { const rt = S.routines.find(r => r.id === UI.param); if (rt) rt.name = el.value; save(); return; }
-  if (d.in === 'height') { S.settings.height = num(el.value); save(); return; }
   if (d.in === 'sound' || d.in === 'wake') { S.settings[d.in] = el.checked; save(); if (d.in === 'wake') el.checked ? requestWake() : releaseWake(); return; }
   if (!S.active) return; const en = S.active.entries[+d.e];
   if (d.in === 'km' || d.in === 'min') { en[d.in] = num(el.value); save(); return; }
@@ -1334,11 +1411,12 @@ document.addEventListener('input', ev => {
 });
 document.addEventListener('change', ev => {
   if (ev.target.id === 'b_files') { onFiles([...ev.target.files]); ev.target.value = ''; }
+  if (ev.target.classList.contains('b_file') && ev.target.files[0]) { onSlotFile(ev.target.dataset.view, ev.target.files[0]); }
 });
 document.addEventListener('focusin', ev => { if (ev.target.matches('.stepper input:not([readonly])')) setTimeout(() => ev.target.select(), 0); });
 
 /* ===================== arranque ===================== */
-loadPhotos().then(render);
+loadPhotos().then(() => { logSuggestions(); render(); });
 render();
 if (S.active) requestWake();
 setTimeout(() => syncNow({ auto: true }), 1500);
