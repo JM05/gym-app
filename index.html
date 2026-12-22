@@ -141,6 +141,8 @@ body.flash main{animation:fl .5s 3}@keyframes fl{50%{background:rgba(255,107,53,
  *  - Photos/: tus fotos de progreso, cuando tocas "Subir fotos ahora" en la app. Van en una carpeta
  *    por semana de carga (por ejemplo Photos/2026-semana52), que solo se crea si esa semana subes alguna.
  *    Cada archivo se llama fecha_vista_id.jpg, por ejemplo 2026-12-22_frente_ab12cd34.jpg.
+ *  - Resúmenes/gym-resumen-AAAA-semanaNN.md: el resumen para Claude de cada semana. Se reemplaza
+ *    cada vez que la app sincroniza esa semana, así queda el más reciente.
  * Solo responde si la app le manda tu clave secreta (se crea con la función crearClave).
  *
  * Instalación:
@@ -162,6 +164,7 @@ const FILE_NAME = 'gym-datos.json';
 const BACKUP_NAME = 'gym-datos-dia-anterior.json';
 const WEEKLY_KEEP = 12; // copias semanales que se conservan
 const PHOTOS_FOLDER = 'Photos'; // dentro de GYM App/Data
+const SUMMARY_FOLDER = 'Resúmenes'; // dentro de GYM App/Data
 const VIEWS = { front: 'frente', right: 'lado-derecho', left: 'lado-izquierdo', back: 'espalda' };
 
 function crearClave() {
@@ -211,6 +214,10 @@ function doPost(e) {
         file.setContent(JSON.stringify(req.data));
         // La primera sincronización de cada semana guarda una copia semanal. Si falla, la sincronización sigue.
         try { weeklyCopy_(req.data); } catch (err) { Logger.log('Copia semanal: ' + err); }
+        // El resumen para Claude de esta semana (reemplaza el anterior de la misma semana).
+        if (typeof req.summary === 'string' && req.summary.length < 500000) {
+          try { weeklySummary_(req.summary); } catch (err) { Logger.log('Resumen semanal: ' + err); }
+        }
         return reply_({ ok: true, savedAt: req.data.savedAt || 0 });
       } finally {
         lock.releaseLock();
@@ -276,6 +283,22 @@ function weeklyCopy_(data) {
   while (it.hasNext()) { const f = it.next(); if (re.test(f.getName())) list.push(f); }
   list.sort((a, b) => a.getName() < b.getName() ? 1 : -1);
   list.slice(WEEKLY_KEEP).forEach(f => f.setTrashed(true));
+}
+
+function weekTag_() {
+  const ymd = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd').split('-').map(Number);
+  const w = isoWeek_(ymd[0], ymd[1], ymd[2]);
+  return w.year + '-semana' + (w.week < 10 ? '0' : '') + w.week;
+}
+
+// Guarda el resumen de la semana en Data/Resúmenes/gym-resumen-AAAA-semanaNN.md.
+function weeklySummary_(text) {
+  const data = getFolder_();
+  const folder = firstFolder_(data.getFoldersByName(SUMMARY_FOLDER)) || data.createFolder(SUMMARY_FOLDER);
+  const name = 'gym-resumen-' + weekTag_() + '.md';
+  const same = folder.getFilesByName(name);
+  while (same.hasNext()) { const f = same.next(); if (!f.isTrashed()) { f.setContent(text); return; } }
+  folder.createFile(name, text, MimeType.PLAIN_TEXT);
 }
 
 // Semana ISO (lunes a domingo; la semana 1 es la que trae el primer jueves del año).
@@ -931,7 +954,7 @@ function vProgress() {
   <div class="sec">Sugerencias</div>
   ${sg.length ? Object.values(sg.reduce((g, s) => { (g[s.tag] = g[s.tag] || { k: s.k, tag: s.tag, items: [] }).items.push(s.t); return g; }, {})).map(g => `<div class="card"><span class="tag ${g.k}">${g.tag}</span>${g.items.map(t => `<div class="small" style="margin:6px 0">${t}</div>`).join('')}</div>`).join('') : '<div class="card small muted">Todo en orden por ahora.</div>'}
   <button class="btn wide" data-a="copySummary">Copiar resumen para Claude</button>
-  <p class="muted xs">Estas sugerencias salen de reglas dentro de la app y funcionan sin señal. Cada semana se guardan solas (y se respaldan en tu Drive); el resumen para Claude incluye las últimas 8 semanas para que las revisemos juntos.</p>
+  <p class="muted xs">Estas sugerencias salen de reglas dentro de la app y funcionan sin señal. Cada semana se guardan solas. Con Drive conectado, el resumen de la semana también se guarda solo en GYM App/Data/Resúmenes, para que Claude lo lea sin que copies nada.</p>
   ${pastWks.length ? `<div class="card"><b>Semanas anteriores</b>${pastWks.map(k => { const it = S.sugLog[k].items; return `<details class="wk"><summary>${wkLabel(k)} · ${it.length ? it.length + (it.length === 1 ? ' sugerencia' : ' sugerencias') : 'todo en orden'}</summary>${it.map(x => `<div class="small" style="margin:6px 0"><span class="tag ${esc(x.k)}">${esc(x.tag)}</span> ${esc(x.t)}</div>`).join('')}</details>`; }).join('')}</div>` : ''}
 
   <div class="sec">Cuerpo</div>
@@ -989,7 +1012,7 @@ function vSettings() {
   <div class="card"><b>Biblioteca de ejercicios</b><p class="muted small">${Object.keys(S.exercises).length} ejercicios. Tócalos para editar nombre, unidad, rango de reps o descanso.</p>
     ${Object.values(S.exercises).sort((a, b) => a.name.localeCompare(b.name)).map(ex => `<div class="list-line" data-a="editEx" data-x="${ex.id}" style="cursor:pointer"><span>${esc(ex.name)}</span><span class="muted xs">${MUS[ex.muscle]}${ex.type === 'w' ? ' · ' + ex.unit : ''}</span></div>`).join('')}</div>
   <button class="btn danger wide" data-a="reset">Restablecer la app</button>
-  <p class="muted xs" style="text-align:center">Gym v10 · funciona sin internet</p>
+  <p class="muted xs" style="text-align:center">Gym v11 · funciona sin internet</p>
   <p class="muted xs" style="text-align:center" id="usage"></p>`;
 }
 
@@ -1217,7 +1240,8 @@ async function syncNow({ auto = false } = {}) {
         applyState(mergeStates(S, remote.state, S.savedAt, rAt), Math.max(Date.now(), rAt + 1)); changedHere = true;
       }
       if (!remoteChanged && c.logDirty) S.savedAt = Math.max(Date.now(), S.savedAt + 1);  // solo cambió el historial de sugerencias
-      const p = payload(); const r = await api({ action: 'put', data: p, base: remote ? rAt : c.base });
+      const p = payload(); let summary = null; try { summary = buildSummary(); } catch (e) { }
+      const r = await api({ action: 'put', data: p, base: remote ? rAt : c.base, summary });
       if (r.conflict) continue;                                           // alguien guardó al mismo tiempo: vuelve a leer y junta
       if (!r.ok) throw new Error(r.error || 'error');
       c.base = r.savedAt; c.pushed = p.savedAt; c.logDirty = false; break;

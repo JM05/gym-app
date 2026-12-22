@@ -31,6 +31,7 @@ Cómo queda la carpeta **GYM App** en tu Drive:
 - **Apps Script** del gym (lo creas tú en el paso 1).
 - **git files**: copia de todos los archivos del repositorio, para tener a la mano la última versión.
 - **Data**: `gym-datos.json` (tus datos al día), `gym-datos-dia-anterior.json`, una copia por semana `gym-AAAA-semanaNN.json` (se conservan las últimas 12) y la carpeta `Photos` con tus fotos: una carpeta por semana en que las subes (por ejemplo `Photos/2026-semana52`, solo se crea si esa semana subes alguna), con nombres como `2026-12-22_frente_ab12cd34.jpg`.
+  También `Resúmenes/gym-resumen-AAAA-semanaNN.md`: el resumen para Claude de cada semana, que la app guarda sola al sincronizar (se reemplaza durante la semana, así queda el más reciente). Puedes pedirle a Claude "revisa mi semana" y lo lee directo de tu Drive.
 
 Instalación:
 1. En Drive, entra a la carpeta **GYM App** → **Nuevo → Más → Google Apps Script**. Ponle de nombre "Gym respaldo".
@@ -52,7 +53,7 @@ Cómo se comporta:
 Nota para quien edite la app: `index.html` trae una copia del script dentro de `<script id="gs-code">` para el botón "Copiar el código del script". Si cambias `sync-apps-script.gs`, actualiza también esa copia.
 
 ## Actualizar
-Cuando cambies archivos, sube el número en `sw.js` (ahora está en `gym-v10`; la siguiente sería `gym-v11`). El celular baja la versión nueva la siguiente vez que abras la app con señal, y la usa a partir de la apertura siguiente.
+Cuando cambies archivos, sube el número en `sw.js` (ahora está en `gym-v11`; la siguiente sería `gym-v12`). El celular baja la versión nueva la siguiente vez que abras la app con señal, y la usa a partir de la apertura siguiente.
 
 ## A tener en cuenta
 - Si no conectas Drive, tus datos viven solo en ese celular: si borras la app de inicio o los datos de Safari, se pierden. Conecta Drive para no perderlos.

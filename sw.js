@@ -1,5 +1,5 @@
 // Sube la versión cada vez que cambies archivos, para que el celular baje la nueva.
-const CACHE = 'gym-v10';
+const CACHE = 'gym-v11';
 const ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

@@ -7,6 +7,8 @@
  *  - Photos/: tus fotos de progreso, cuando tocas "Subir fotos ahora" en la app. Van en una carpeta
  *    por semana de carga (por ejemplo Photos/2026-semana52), que solo se crea si esa semana subes alguna.
  *    Cada archivo se llama fecha_vista_id.jpg, por ejemplo 2026-12-22_frente_ab12cd34.jpg.
+ *  - Resúmenes/gym-resumen-AAAA-semanaNN.md: el resumen para Claude de cada semana. Se reemplaza
+ *    cada vez que la app sincroniza esa semana, así queda el más reciente.
  * Solo responde si la app le manda tu clave secreta (se crea con la función crearClave).
  *
  * Instalación:
@@ -28,6 +30,7 @@ const FILE_NAME = 'gym-datos.json';
 const BACKUP_NAME = 'gym-datos-dia-anterior.json';
 const WEEKLY_KEEP = 12; // copias semanales que se conservan
 const PHOTOS_FOLDER = 'Photos'; // dentro de GYM App/Data
+const SUMMARY_FOLDER = 'Resúmenes'; // dentro de GYM App/Data
 const VIEWS = { front: 'frente', right: 'lado-derecho', left: 'lado-izquierdo', back: 'espalda' };
 
 function crearClave() {
@@ -77,6 +80,10 @@ function doPost(e) {
         file.setContent(JSON.stringify(req.data));
         // La primera sincronización de cada semana guarda una copia semanal. Si falla, la sincronización sigue.
         try { weeklyCopy_(req.data); } catch (err) { Logger.log('Copia semanal: ' + err); }
+        // El resumen para Claude de esta semana (reemplaza el anterior de la misma semana).
+        if (typeof req.summary === 'string' && req.summary.length < 500000) {
+          try { weeklySummary_(req.summary); } catch (err) { Logger.log('Resumen semanal: ' + err); }
+        }
         return reply_({ ok: true, savedAt: req.data.savedAt || 0 });
       } finally {
         lock.releaseLock();
@@ -142,6 +149,22 @@ function weeklyCopy_(data) {
   while (it.hasNext()) { const f = it.next(); if (re.test(f.getName())) list.push(f); }
   list.sort((a, b) => a.getName() < b.getName() ? 1 : -1);
   list.slice(WEEKLY_KEEP).forEach(f => f.setTrashed(true));
+}
+
+function weekTag_() {
+  const ymd = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd').split('-').map(Number);
+  const w = isoWeek_(ymd[0], ymd[1], ymd[2]);
+  return w.year + '-semana' + (w.week < 10 ? '0' : '') + w.week;
+}
+
+// Guarda el resumen de la semana en Data/Resúmenes/gym-resumen-AAAA-semanaNN.md.
+function weeklySummary_(text) {
+  const data = getFolder_();
+  const folder = firstFolder_(data.getFoldersByName(SUMMARY_FOLDER)) || data.createFolder(SUMMARY_FOLDER);
+  const name = 'gym-resumen-' + weekTag_() + '.md';
+  const same = folder.getFilesByName(name);
+  while (same.hasNext()) { const f = same.next(); if (!f.isTrashed()) { f.setContent(text); return; } }
+  folder.createFile(name, text, MimeType.PLAIN_TEXT);
 }
 
 // Semana ISO (lunes a domingo; la semana 1 es la que trae el primer jueves del año).
